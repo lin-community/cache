@@ -1,0 +1,159 @@
+//! `@NoGC` 4-bit Count-Min Sketch with periodic right-shift decay for W-TinyLFU.
+
+/// Fixed-size 4-bit Count-Min Sketch (two counters per byte) with periodic halving.
+pub struct CountMinSketch {
+	bytes: List[U8]
+	width: I64
+	depth: I64
+	adds: I64
+	sampleSize: I64
+}
+
+def CountMinSketch {
+	/// Creates a sketch with `width` counters per row and `depth` rows.
+	///
+	/// Out-of-range dimensions are clamped defensively so direct construction can
+	/// never allocate unbounded memory or divide by zero.
+	pub fun New(width: I64, depth: I64) -> CountMinSketch {
+		var w = width
+		var d = depth
+		if w < 1 {
+			w = 1
+		}
+		if w > 1_048_576 {
+			w = 1_048_576
+		}
+		if d < 1 {
+			d = 1
+		}
+		if d > 8 {
+			d = 8
+		}
+		let perRow = (w + 1) / 2
+		let total = d * perRow
+		let buf = List[U8].WithCapacity(total)
+		var i: I64 = 0
+		for i < total {
+			buf.Push(0u8)
+			i += 1
+		}
+		let sample = w * 10
+		CountMinSketch{
+			bytes: buf
+			width: w
+			depth: d
+			adds: 0
+			sampleSize: sample
+		}
+	}
+
+	/// Number of counters per row.
+	pub fun Width(self) -> I64 {
+		self.width
+	}
+
+	/// Number of rows.
+	pub fun Depth(self) -> I64 {
+		self.depth
+	}
+
+	/// Number of increments before the next decay sweep.
+	pub fun SampleSize(self) -> I64 {
+		self.sampleSize
+	}
+
+	/// Current increment count since the last decay sweep.
+	pub fun Adds(self) -> I64 {
+		self.adds
+	}
+
+	@NoGC
+	fun Mix(x: U64, row: I64) -> U64 {
+		var h = x ^ row as U64 * 0x9E3779B97F4A7C15u64
+		h = h ^ h >> 30
+		h = h * 0xBF58476D1CE4E5B9u64
+		h = h ^ h >> 27
+		h = h * 0x94D049BB133111EBu64
+		h ^ h >> 31
+	}
+
+	@NoGC
+	fun RowOffset(self, row: I64) -> I64 {
+		row * ((self.width + 1) / 2)
+	}
+
+	/// Returns the minimum 4-bit counter across all rows for `hash`.
+	@NoGC
+	pub fun Estimate(self, hash: U64) -> I64 {
+		var minV: I64 = 15
+		var r: I64 = 0
+		for r < self.depth {
+			let h = CountMinSketch.Mix(hash, r)
+			let col = (h % self.width as U64) as I64
+			let byteIdx = self.RowOffset(r) + col / 2
+			let b = self.bytes[byteIdx]
+			let v = if col % 2 == 0 { (b & 0x0F) as I64 } else { (b >> 4 & 0x0F) as I64 }
+			if v < minV {
+				minV = v
+			}
+			r += 1
+		}
+		minV
+	}
+
+	/// Records one access for `hash`, saturating counters at 15 and decaying
+	/// every `sampleSize` increments.
+	@NoGC
+	pub fun Add(var self, hash: U64) {
+		var r: I64 = 0
+		for r < self.depth {
+			let h = CountMinSketch.Mix(hash, r)
+			let col = (h % self.width as U64) as I64
+			let byteIdx = self.RowOffset(r) + col / 2
+			let b = self.bytes[byteIdx]
+			if col % 2 == 0 {
+				let v = (b & 0x0F) as I64
+				if v < 15 {
+					self.bytes.Set(byteIdx, (b & 0xF0 | (v + 1) as U8) as U8)
+				}
+			} else {
+				let v = (b >> 4 & 0x0F) as I64
+				if v < 15 {
+					self.bytes.Set(byteIdx, (b & 0x0F | (v + 1) as U8 << 4) as U8)
+				}
+			}
+			r += 1
+		}
+		self.adds += 1
+		if self.adds >= self.sampleSize {
+			self.Decay()
+			self.adds = 0
+		}
+	}
+
+	/// Right-shifts every 4-bit counter by one (halves all frequencies).
+	@NoGC
+	pub fun Decay(var self) {
+		var i: I64 = 0
+		let n = self.bytes.Len()
+		for i < n {
+			let b = self.bytes[i]
+			let lo = (b & 0x0F) >> 1 & 0x0F
+			let hi = b >> 4 >> 1 & 0x0F
+			self.bytes.Set(i, (lo | hi << 4) as U8)
+			i += 1
+		}
+	}
+
+	/// Zeroes all counters and resets the decay counter.
+	@NoGC
+	pub fun Reset(var self) {
+		var i: I64 = 0
+		let n = self.bytes.Len()
+		for i < n {
+			self.bytes.Set(i, 0u8)
+			i += 1
+		}
+		self.adds = 0
+	}
+}

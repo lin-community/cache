@@ -1,0 +1,119 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchCacheNew(opts: CacheOptions) -> Cache[I64] {
+	match Cache[I64].New(opts) {
+		.Ok(c) => c
+		.Err(e) => panic ("cache bench new failed: " + e.ToString())
+	}
+}
+
+fun BenchCacheKeys(prefix: String, n: I64) -> List[String] {
+	let out = List[String].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(prefix + i.ToString())
+		i += 1
+	}
+	out
+}
+
+fun BenchCacheSet(c: Cache[I64], key: String, val: I64) {
+	match c.SetAt(key, val, 0, 1, 0) {
+		.Ok(_) => .()
+		.Err(e) => panic ("cache bench set failed: " + e.ToString())
+	}
+}
+
+@Bench
+fun BenchCacheGetHit(b: ^testing.Bench) {
+	let c = BenchCacheNew(CacheOptions.Lru(1024))
+	let keys = BenchCacheKeys("hot:", 64)
+	var i: I64 = 0
+	for i < keys.Len() {
+		BenchCacheSet(c, keys[i], i)
+		i += 1
+	}
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % keys.Len()
+		match c.GetAt(keys[idx], 0) {
+			.Some(v) => b.Keep(v)
+			.None => panic "BenchCacheGetHit: preloaded key missing"
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchCacheSetEvict(b: ^testing.Bench) {
+	let c = BenchCacheNew(CacheOptions.Lru(64))
+	let keys = BenchCacheKeys("set:", 256)
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % keys.Len()
+		match c.SetAt(keys[idx], counter[0], 0, 1, 0) {
+			.Ok(_) => b.Keep(true)
+			.Err(e) => panic ("BenchCacheSetEvict: " + e.ToString())
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+	b.Keep(c.Len())
+}
+
+@Bench
+fun BenchTinyLfuMix10k(b: ^testing.Bench) {
+	let c = BenchCacheNew(CacheOptions{ capacity: 512; policy: .TinyLfu })
+	let keys = BenchCacheKeys("mix:", 1024)
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		var sink: I64 = 0
+		var j: I64 = 0
+		for j < 10000 {
+			let idx = (counter[0] + j) % keys.Len()
+			let key = keys[idx]
+			if j % 3 == 0 {
+				match c.SetAt(key, j, 0, 1, 0) {
+					.Ok(_) => .()
+					.Err(e) => panic ("BenchTinyLfuMix10k set: " + e.ToString())
+				}
+			} else {
+				match c.GetAt(key, 0) {
+					.Some(v) => {
+						sink += v
+					}
+					.None => .()
+				}
+			}
+			j += 1
+		}
+		b.Keep(sink)
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchPurgeExpired10k(b: ^testing.Bench) {
+	let c = BenchCacheNew(CacheOptions.Lru(10000))
+	let keys = BenchCacheKeys("exp:", 10000)
+	b.Iter(() => {
+		var i: I64 = 0
+		for i < keys.Len() {
+			match c.SetAt(keys[i], i, 1, 1, 0) {
+				.Ok(_) => .()
+				.Err(e) => panic ("BenchPurgeExpired10k fill: " + e.ToString())
+			}
+			i += 1
+		}
+		let purged = c.PurgeExpiredAt(1)
+		if purged != keys.Len() {
+			panic ("BenchPurgeExpired10k: expected 10000 purged, got " + purged.ToString())
+		}
+		b.Keep(purged)
+	})
+	b.Keep(c.Len())
+}

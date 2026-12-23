@@ -1,0 +1,155 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.testing
+import std.time
+
+fun SfExpectOk(t: ^testing.Test, r: I64 ! String, label: String) -> I64 {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e)
+			0
+		}
+	}
+}
+
+fun SfErrText(r: I64 ! String) -> String {
+	match r {
+		.Ok(_) => "ok"
+		.Err(e) => e
+	}
+}
+
+fun SfWaitForWaiters(t: ^testing.Test, sf: Singleflight[I64], key: String, want: I64, label: String) {
+	var waiting = true
+	var loops: I64 = 0
+	for waiting && loops < 2000 {
+		if sf.WaiterCount(key) >= want {
+			waiting = false
+		} else {
+			time.SleepMillis(1)
+			loops += 1
+		}
+	}
+	if waiting {
+		t.Fail(label + ": timed out waiting for " + want.ToString() + " waiters (saw " + sf.WaiterCount(key).ToString() + ")")
+	}
+}
+
+fun SfRelease(ch: Channel[Bool]) {
+	match ch.TrySend(true) {
+		.Ok => .()
+		.Full => .()
+		.Closed => .()
+	}
+}
+
+@Test
+fun TestSingleflight8WaitersCoalesce(t: ^testing.Test) {
+	let sf = Singleflight[I64].New()
+	let calls = Mutex[I64].New(0)
+	let gate = Channel[Bool].New(1)
+	let loader: () -> Result[I64, String] = () => {
+		calls.With((c) => {
+			*c = *c + 1
+		})
+		_ = <-gate
+		.Ok(42)
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let sfRef = sf
+		let loaderRef = loader
+		tasks.Push(spawn {
+			let r = sfRef.Do("cold", loaderRef)
+			match r {
+				.Ok(v) => if v == 42 { 1 } else { 0 }
+				.Err(_) => 0
+			}
+		})
+		w += 1
+	}
+	SfWaitForWaiters(t, sf, "cold", 7, "8 waiters")
+	SfRelease(gate)
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 8, "all 8 waiters received the same value 42")
+	t.Equal(calls.Get(), 1, "loaderCalls == 1")
+	t.Equal(sf.InFlightCount(), 0, "no in-flight keys remain")
+	t.Equal(sf.WaiterCount("cold"), 0, "waiters cleared after broadcast")
+}
+
+@Test
+fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
+	let sf = Singleflight[I64].New()
+	let calls = Mutex[I64].New(0)
+	let gate = Channel[Bool].New(1)
+	let failingLoader: () -> Result[I64, String] = () => {
+		calls.With((c) => {
+			*c = *c + 1
+		})
+		_ = <-gate
+		.Err("boom")
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let sfRef = sf
+		let loaderRef = failingLoader
+		tasks.Push(spawn {
+			let r = sfRef.Do("fail", loaderRef)
+			match r {
+				.Ok(_) => 0
+				.Err(e) => if e == "boom" { 1 } else { 0 }
+			}
+		})
+		w += 1
+	}
+	SfWaitForWaiters(t, sf, "fail", 3, "4 waiters on failing loader")
+	SfRelease(gate)
+	var errs: I64 = 0
+	for task in tasks {
+		errs += task.Join()
+	}
+	t.Equal(errs, 4, "all 4 waiters observed the propagated error")
+	t.Equal(calls.Get(), 1, "failing loader invoked once for coalesced batch")
+	t.Equal(sf.InFlightCount(), 0, "failed flight removed from map")
+
+	// Retry after failure invokes the loader again and succeeds.
+	let retryCalls = Mutex[I64].New(0)
+	let goodLoader: () -> Result[I64, String] = () => {
+		retryCalls.With((c) => {
+			*c = *c + 1
+		})
+		.Ok(99)
+	}
+	let r2 = SfExpectOk(t, sf.Do("fail", goodLoader), "retry after failure")
+	t.Equal(r2, 99, "retry returns success value")
+	t.Equal(retryCalls.Get(), 1, "retry invoked loader once")
+
+	// Singleflight does not cache successful results beyond the in-flight window.
+	let r3 = SfExpectOk(t, sf.Do("fail", goodLoader), "second sequential call")
+	t.Equal(r3, 99, "second call returns success value")
+	t.Equal(retryCalls.Get(), 2, "sequential call after completion invokes loader again")
+}
+
+@Test
+fun TestSingleflightEmptyKeyAccepted(t: ^testing.Test) {
+	let sf = Singleflight[I64].New()
+	let calls = Mutex[I64].New(0)
+	let loader: () -> Result[I64, String] = () => {
+		calls.With((c) => {
+			*c = *c + 1
+		})
+		.Ok(5)
+	}
+	let v = SfExpectOk(t, sf.Do("", loader), "empty key")
+	t.Equal(v, 5, "empty key ordinary String key")
+	t.Equal(calls.Get(), 1, "loader invoked once")
+	t.Equal(sf.InFlightCount(), 0, "no pending flight")
+	let err = SfErrText(sf.Do("", () => .Err("bad")))
+	t.Equal(err, "bad", "loader error propagates as String")
+}

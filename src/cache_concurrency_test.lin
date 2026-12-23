@@ -1,0 +1,82 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.testing
+
+fun CacheConcWorker(c: Cache[I64], worker: I64, iters: I64) -> I64 {
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		let own = "w" + worker.ToString() + ":" + (i % 8).ToString()
+		let val = worker * 1000 + i
+		match c.SetAt(own, val, 0, 1, 0) {
+			.Ok(_) => .()
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match c.GetAt(own, 0) {
+			.Some(v) => if v != val {
+				ok = false
+			}
+			.None => {
+				ok = false
+			}
+		}
+		let mod = i % 5
+		if mod == 0 {
+			match c.SetAt("shared", i, 0, 1, 0) {
+				.Ok(_) => .()
+				.Err(_) => {
+					ok = false
+				}
+			}
+		} else if mod == 1 {
+			_ = c.GetAt("shared", 0)
+		} else if mod == 2 {
+			_ = c.Delete("shared")
+		} else if mod == 3 {
+			let n = c.Len()
+			let s = c.Stats()
+			if n > 64 || s.len > 64 || s.weight > 128 || s.hits < 0 || s.misses < 0 {
+				ok = false
+			}
+		} else {
+			_ = c.PurgeExpiredAt(0)
+		}
+		i += 1
+	}
+	if ok {
+		1
+	} else {
+		0
+	}
+}
+
+@Test
+fun TestConcurrent6WorkersMixedReadWrite(t: ^testing.Test) {
+	let opts = CacheOptions{ capacity: 64; maxWeight: 128; policy: .TinyLfu }
+	let c = match Cache[I64].New(opts) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("new failed: " + e.ToString())
+			return
+		}
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let shared = c
+		let worker = w
+		tasks.Push(spawn CacheConcWorker(shared, worker, 300))
+		w += 1
+	}
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 6, "all 6 concurrent workers succeeded")
+	t.Assert(c.Len() <= 64, "Len invariant under concurrency")
+	let s = c.Stats()
+	t.Assert(s.weight <= 128, "weight invariant under concurrency")
+	t.Assert(s.hits + s.misses > 0, "concurrent stats updated")
+}

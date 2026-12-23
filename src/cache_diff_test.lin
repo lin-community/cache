@@ -1,0 +1,347 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+const NAIVE_NO_EXPIRY: I64 = 9223372036854775807
+
+struct NaiveLru {
+	capacity: I64
+	maxWeight: I64
+	keys: List[String]
+	vals: List[I64]
+	exps: List[I64]
+	weights: List[I64]
+	hits: I64
+	misses: I64
+	evictions: I64
+	expirations: I64
+}
+
+fun NaiveNew(capacity: I64, maxWeight: I64) -> NaiveLru {
+	NaiveLru{
+		capacity: capacity
+		maxWeight: maxWeight
+		keys: List[String].New()
+		vals: List[I64].New()
+		exps: List[I64].New()
+		weights: List[I64].New()
+		hits: 0
+		misses: 0
+		evictions: 0
+		expirations: 0
+	}
+}
+
+fun NaiveFind(m: NaiveLru, key: String) -> I64 {
+	var i: I64 = 0
+	for i < m.keys.Len() {
+		if m.keys[i] == key { return i }
+		i += 1
+	}
+	-1
+}
+
+fun NaiveTotalWeight(m: NaiveLru) -> I64 {
+	var total: I64 = 0
+	var i: I64 = 0
+	for i < m.weights.Len() {
+		total += m.weights[i]
+		i += 1
+	}
+	total
+}
+
+fun NaiveRemoveAt(var m: NaiveLru, idx: I64) {
+	let n = m.keys.Len()
+	var i = idx
+	for i < n - 1 {
+		m.keys.Set(i, m.keys[i + 1])
+		m.vals.Set(i, m.vals[i + 1])
+		m.exps.Set(i, m.exps[i + 1])
+		m.weights.Set(i, m.weights[i + 1])
+		i += 1
+	}
+	match m.keys.Pop() {
+		.Some(_) => .()
+		.None => .()
+	}
+	match m.vals.Pop() {
+		.Some(_) => .()
+		.None => .()
+	}
+	match m.exps.Pop() {
+		.Some(_) => .()
+		.None => .()
+	}
+	match m.weights.Pop() {
+		.Some(_) => .()
+		.None => .()
+	}
+}
+
+fun NaiveInsertFront(var m: NaiveLru, key: String, val: I64, exp: I64, weight: I64) {
+	let n = m.keys.Len()
+	if n == 0 {
+		m.keys.Push(key)
+		m.vals.Push(val)
+		m.exps.Push(exp)
+		m.weights.Push(weight)
+	} else {
+		let lk = m.keys[n - 1]
+		let lv = m.vals[n - 1]
+		let le = m.exps[n - 1]
+		let lw = m.weights[n - 1]
+		m.keys.Push(lk)
+		m.vals.Push(lv)
+		m.exps.Push(le)
+		m.weights.Push(lw)
+		var i = n
+		for i > 0 {
+			m.keys.Set(i, m.keys[i - 1])
+			m.vals.Set(i, m.vals[i - 1])
+			m.exps.Set(i, m.exps[i - 1])
+			m.weights.Set(i, m.weights[i - 1])
+			i -= 1
+		}
+		m.keys.Set(0, key)
+		m.vals.Set(0, val)
+		m.exps.Set(0, exp)
+		m.weights.Set(0, weight)
+	}
+}
+
+fun NaiveMoveToFront(var m: NaiveLru, idx: I64) {
+	if idx <= 0 { return }
+	let k = m.keys[idx]
+	let v = m.vals[idx]
+	let e = m.exps[idx]
+	let w = m.weights[idx]
+	var i = idx
+	for i > 0 {
+		m.keys.Set(i, m.keys[i - 1])
+		m.vals.Set(i, m.vals[i - 1])
+		m.exps.Set(i, m.exps[i - 1])
+		m.weights.Set(i, m.weights[i - 1])
+		i -= 1
+	}
+	m.keys.Set(0, k)
+	m.vals.Set(0, v)
+	m.exps.Set(0, e)
+	m.weights.Set(0, w)
+}
+
+fun NaiveEvictTail(var m: NaiveLru) -> I64 {
+	let last = m.keys.Len() - 1
+	if last < 0 { return 0 }
+	let w = m.weights[last]
+	NaiveRemoveAt(var m, last)
+	m.evictions += 1
+	w
+}
+
+fun NaiveGetAt(var m: NaiveLru, key: String, nowMs: I64) -> ?I64 {
+	let idx = NaiveFind(m, key)
+	if idx < 0 {
+		m.misses += 1
+		return .None
+	}
+	let exp = m.exps[idx]
+	if exp != NAIVE_NO_EXPIRY && nowMs >= exp {
+		NaiveRemoveAt(var m, idx)
+		m.expirations += 1
+		m.misses += 1
+		return .None
+	}
+	NaiveMoveToFront(var m, idx)
+	m.hits += 1
+	.Some(m.vals[0])
+}
+
+fun NaiveSetAt(var m: NaiveLru, key: String, val: I64, ttlMs: I64, weight: I64, nowMs: I64) {
+	let exp = if ttlMs == 0 { NAIVE_NO_EXPIRY } else { nowMs + ttlMs }
+	let idx = NaiveFind(m, key)
+	if idx >= 0 {
+		NaiveMoveToFront(var m, idx)
+		var base = NaiveTotalWeight(m) - m.weights[0]
+		for m.maxWeight > 0 && weight > m.maxWeight - base && m.keys.Len() > 1 {
+			base -= NaiveEvictTail(var m)
+		}
+		m.vals.Set(0, val)
+		m.exps.Set(0, exp)
+		m.weights.Set(0, weight)
+		return
+	}
+	for m.maxWeight > 0 && weight > m.maxWeight - NaiveTotalWeight(m) {
+		if NaiveEvictTail(var m) == 0 && m.keys.Len() == 0 { break }
+	}
+	for m.keys.Len() >= m.capacity {
+		if NaiveEvictTail(var m) == 0 && m.keys.Len() == 0 { break }
+	}
+	NaiveInsertFront(var m, key, val, exp, weight)
+}
+
+fun NaiveDelete(var m: NaiveLru, key: String) -> Bool {
+	let idx = NaiveFind(m, key)
+	if idx < 0 { return false }
+	NaiveRemoveAt(var m, idx)
+	true
+}
+
+fun NaivePurgeExpiredAt(var m: NaiveLru, nowMs: I64) -> I64 {
+	var removed: I64 = 0
+	var i = m.keys.Len() - 1
+	for i >= 0 {
+		let exp = m.exps[i]
+		if exp != NAIVE_NO_EXPIRY && nowMs >= exp {
+			NaiveRemoveAt(var m, i)
+			m.expirations += 1
+			removed += 1
+		}
+		i -= 1
+	}
+	removed
+}
+
+fun NextRand(var state: U64) -> U64 {
+	state = state * 6364136223846793005u64 + 1442695040888963407u64
+	state
+}
+
+fun DiffKey(idx: I64) -> String {
+	"k" + idx.ToString()
+}
+
+fun DiffCheckStats(t: ^testing.Test, c: Cache[I64], m: NaiveLru, label: String) {
+	let s = c.Stats()
+	t.Equal(s.hits, m.hits, label + " hits")
+	t.Equal(s.misses, m.misses, label + " misses")
+	t.Equal(s.evictions, m.evictions, label + " evictions")
+	t.Equal(s.expirations, m.expirations, label + " expirations")
+	t.Equal(s.len, m.keys.Len(), label + " len")
+	t.Equal(s.weight, NaiveTotalWeight(m), label + " weight")
+}
+
+@Test
+fun TestDifferentialVsNaiveLru300Steps(t: ^testing.Test) {
+	let capacity: I64 = 16
+	let maxWeight: I64 = 64
+	let c = match Cache[I64].New(CacheOptions{ capacity: capacity; maxWeight: maxWeight }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("new failed: " + e.ToString())
+			return
+		}
+	}
+	var m = NaiveNew(capacity, maxWeight)
+	var rng: U64 = 0x9E3779B97F4A7C15u64
+	var now: I64 = 1000
+	var step: I64 = 0
+	for step < 300 {
+		rng = NextRand(var rng)
+		let op = (rng % 100u64) as I64
+		rng = NextRand(var rng)
+		let key = DiffKey((rng % 24u64) as I64)
+		if op < 35 {
+			rng = NextRand(var rng)
+			let ttl = if rng % 4u64 == 0u64 { 0 } else { (rng % 60u64 + 1) as I64 }
+			rng = NextRand(var rng)
+			let weight = (rng % 8u64 + 1) as I64
+			let val = step * 7 + 3
+			match c.SetAt(key, val, ttl, weight, now) {
+				.Ok(_) => .()
+				.Err(e) => t.Fail("step " + step.ToString() + " SetAt: " + e.ToString())
+			}
+			NaiveSetAt(var m, key, val, ttl, weight, now)
+		} else if op < 75 {
+			let cr = c.GetAt(key, now)
+			let nr = NaiveGetAt(var m, key, now)
+			match cr {
+				.Some(cv) => match nr {
+					.Some(nv) => t.Equal(cv, nv, "step " + step.ToString() + " get value")
+					.None => t.Fail("step " + step.ToString() + " cache hit vs naive miss")
+				}
+				.None => match nr {
+					.Some(_) => t.Fail("step " + step.ToString() + " cache miss vs naive hit")
+					.None => .()
+				}
+			}
+		} else if op < 85 {
+			let cd = c.Delete(key)
+			let nd = NaiveDelete(var m, key)
+			t.Equal(cd, nd, "step " + step.ToString() + " delete result")
+		} else if op < 92 {
+			let cp = c.PurgeExpiredAt(now)
+			let np = NaivePurgeExpiredAt(var m, now)
+			t.Equal(cp, np, "step " + step.ToString() + " purge count")
+		} else {
+			rng = NextRand(var rng)
+			now += (rng % 10u64 + 1) as I64
+		}
+		DiffCheckStats(t, c, m, "step " + step.ToString())
+		step += 1
+	}
+	t.Assert(m.hits > 0 && m.misses > 0 && m.evictions > 0, "differential exercised hits/misses/evictions")
+	t.Assert(m.expirations > 0, "differential exercised expirations")
+}
+
+@Test
+fun TestStress100kMixedNoLeak(t: ^testing.Test) {
+	let capacity: I64 = 128
+	let maxWeight: I64 = 1024
+	let c = match Cache[I64].New(CacheOptions{ capacity: capacity; maxWeight: maxWeight }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("new failed: " + e.ToString())
+			return
+		}
+	}
+	var rng: U64 = 0xD1B54A32D192ED03u64
+	var now: I64 = 0
+	var step: I64 = 0
+	var invariantsOk = true
+	for step < 100000 {
+		rng = NextRand(var rng)
+		let op = (rng % 100u64) as I64
+		rng = NextRand(var rng)
+		let key = DiffKey((rng % 512u64) as I64)
+		if op < 40 {
+			rng = NextRand(var rng)
+			let ttl = if rng % 3u64 == 0u64 { 0 } else { (rng % 80u64 + 1) as I64 }
+			rng = NextRand(var rng)
+			let weight = (rng % 16u64 + 1) as I64
+			match c.SetAt(key, step, ttl, weight, now) {
+				.Ok(_) => .()
+				.Err(e) => t.Fail("stress step " + step.ToString() + " SetAt: " + e.ToString())
+			}
+		} else if op < 75 {
+			_ = c.GetAt(key, now)
+		} else if op < 85 {
+			_ = c.Delete(key)
+		} else if op < 90 {
+			_ = c.PurgeExpiredAt(now)
+		} else {
+			now += 1
+		}
+		if step % 1000 == 0 {
+			let s = c.Stats()
+			if c.Len() > capacity {
+				invariantsOk = false
+			}
+			if s.weight > maxWeight {
+				invariantsOk = false
+			}
+			if s.len != c.Len() {
+				invariantsOk = false
+			}
+		}
+		step += 1
+	}
+	t.Assert(invariantsOk, "Len <= capacity and weight <= maxWeight throughout 100k ops")
+	t.Assert(c.Len() <= capacity, "final Len <= capacity")
+	let finalStats = c.Stats()
+	t.Assert(finalStats.weight <= maxWeight, "final weight <= maxWeight")
+	t.Assert(finalStats.hits > 0, "stress observed hits: " + finalStats.hits.ToString())
+	t.Assert(finalStats.misses > 0, "stress observed misses: " + finalStats.misses.ToString())
+	t.Assert(finalStats.evictions > 0, "stress observed evictions: " + finalStats.evictions.ToString())
+	t.Assert(finalStats.expirations > 0, "stress observed expirations: " + finalStats.expirations.ToString())
+}

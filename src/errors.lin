@@ -1,0 +1,42 @@
+//! Structured errors for the `cache` package.
+
+/// Error category returned by fallible `cache` APIs.
+pub enum CacheErrorKind {
+	InvalidConfig
+	LimitExceeded
+}
+
+def CacheErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid config"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+/// Structured error returned by fallible `cache` operations.
+pub struct CacheError {
+	pub kind: CacheErrorKind
+	pub message: String
+}
+
+def CacheError {
+	/// Creates an error with an explicit kind and human-readable message.
+	pub fun New(kind: CacheErrorKind, message: String) -> CacheError {
+		CacheError{ kind: kind; message: message }
+	}
+
+	/// Returns the structured error kind.
+	pub fun Kind(self) -> CacheErrorKind {
+		self.kind
+	}
+}
+
+/// Returns a single-line diagnostic prefixed with `"cache: "`.
+def CacheError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "cache: " + self.kind.ToString() }
+		"cache: " + self.kind.ToString() + ": " + self.message
+	}
+}

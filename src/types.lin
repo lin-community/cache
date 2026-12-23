@@ -1,0 +1,101 @@
+//! Public configuration, statistics, and eviction policy types.
+
+/// Default maximum number of entries held by a cache.
+pub const DEFAULT_CAPACITY: I64 = 1024
+
+/// Default maximum total weight (`0` = only entry count is limited).
+pub const DEFAULT_MAX_WEIGHT: I64 = 0
+
+/// Default number of 4-bit Count-Min Sketch counters per row (`0` = auto).
+pub const DEFAULT_SKETCH_WIDTH: I64 = 0
+
+/// Fixed number of rows in the TinyLFU Count-Min Sketch.
+pub const DEFAULT_SKETCH_DEPTH: I64 = 4
+
+/// Upper bound on explicit sketch width to keep pre-allocation bounded.
+pub const MAX_SKETCH_WIDTH: I64 = 1_048_576
+
+/// Upper bound on sketch depth.
+pub const MAX_SKETCH_DEPTH: I64 = 8
+
+/// Admission / eviction policy used by a `Cache`.
+pub enum EvictionPolicy {
+	Lru
+	TinyLfu
+}
+
+def EvictionPolicy: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Lru => "lru"
+			.TinyLfu => "tiny-lfu"
+		}
+	}
+}
+
+/// Configuration for constructing a `Cache`.
+///
+/// All fields have defaults so future additions remain source compatible.
+pub struct CacheOptions {
+	/// Hard limit on live entries (`> 0`).
+	pub capacity: I64 = DEFAULT_CAPACITY
+	/// Optional hard limit on total entry weight (`0` = unlimited, negative rejected).
+	pub maxWeight: I64 = DEFAULT_MAX_WEIGHT
+	/// Eviction / admission policy.
+	pub policy: EvictionPolicy = .Lru
+	/// TinyLFU Count-Min Sketch counters per row (`0` = auto sized from `capacity`).
+	pub sketchWidth: I64 = DEFAULT_SKETCH_WIDTH
+}
+
+def CacheOptions {
+	/// Returns default options (`capacity = 1024`, LRU policy, no weight cap).
+	pub fun Default() -> CacheOptions {
+		CacheOptions{}
+	}
+
+	/// Creates options with the given entry capacity and defaults for the rest.
+	pub fun New(capacity: I64) -> CacheOptions {
+		CacheOptions{ capacity: capacity }
+	}
+
+	/// Creates LRU options with the given entry capacity.
+	pub fun Lru(capacity: I64) -> CacheOptions {
+		CacheOptions{ capacity: capacity; policy: .Lru }
+	}
+
+	/// Creates W-TinyLFU options with the given entry capacity.
+	pub fun TinyLfu(capacity: I64) -> CacheOptions {
+		CacheOptions{ capacity: capacity; policy: .TinyLfu }
+	}
+
+	/// Validates all configuration fields, returning `.InvalidConfig` on violation.
+	pub fun Validate(self) -> Unit ! CacheError {
+		if self.capacity <= 0 {
+			return .Err(CacheError.New(.InvalidConfig, "capacity must be > 0"))
+		}
+		if self.maxWeight < 0 {
+			return .Err(CacheError.New(.InvalidConfig, "maxWeight must be >= 0"))
+		}
+		if self.sketchWidth < 0 || self.sketchWidth > MAX_SKETCH_WIDTH {
+			return .Err(CacheError.New(.InvalidConfig, "sketchWidth must be in [0, " + MAX_SKETCH_WIDTH.ToString() + "]"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Cumulative counters plus current occupancy returned by `Cache.Stats()`.
+pub struct CacheStats {
+	pub hits: I64 = 0
+	pub misses: I64 = 0
+	pub evictions: I64 = 0
+	pub expirations: I64 = 0
+	pub len: I64 = 0
+	pub weight: I64 = 0
+}
+
+def CacheStats {
+	/// Returns a zeroed statistics snapshot.
+	pub fun Zero() -> CacheStats {
+		CacheStats{}
+	}
+}

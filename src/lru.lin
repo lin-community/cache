@@ -1,0 +1,202 @@
+//! Flat-arena doubly linked LRU list keyed by `String`.
+//!
+//! All nodes live in parallel `List` arrays indexed by `I32`; links are `I32`
+//! node ids (`-1` sentinel) with no `^Node` pointer graph (Pattern P2 / C11).
+//! Removed slots are pushed onto a free list and reused by later allocations.
+
+/// Flat-arena LRU list with generic value payloads and per-entry metadata.
+pub struct Lru[V] {
+	keys: List[String]
+	vals: List[V]
+	expires: List[I64]
+	weights: List[I64]
+	prev: List[I32]
+	next: List[I32]
+	free: List[I32]
+	head: I32
+	tail: I32
+	len: I64
+	totalWeight: I64
+}
+
+def[V] Lru[V] {
+	/// Creates an empty LRU arena.
+	pub fun New() -> Lru[V] {
+		Lru[V]{
+			keys: List[String].New()
+			vals: List[V].New()
+			expires: List[I64].New()
+			weights: List[I64].New()
+			prev: List[I32].New()
+			next: List[I32].New()
+			free: List[I32].New()
+			head: -1
+			tail: -1
+			len: 0
+			totalWeight: 0
+		}
+	}
+
+	/// Number of live nodes.
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	/// Sum of weights of live nodes.
+	pub fun TotalWeight(self) -> I64 {
+		self.totalWeight
+	}
+
+	/// Most-recently-used node id, or `-1` when empty.
+	pub fun Head(self) -> I32 {
+		self.head
+	}
+
+	/// Least-recently-used node id, or `-1` when empty.
+	pub fun Tail(self) -> I32 {
+		self.tail
+	}
+
+	/// Key stored at node id `idx`.
+	pub fun KeyAt(self, idx: I32) -> String {
+		self.keys[idx as I64]
+	}
+
+	/// Value stored at node id `idx`.
+	pub fun ValAt(self, idx: I32) -> V {
+		self.vals[idx as I64]
+	}
+
+	/// Absolute expiry timestamp in ms (`I64_MAX` means never expire).
+	pub fun ExpiresAt(self, idx: I32) -> I64 {
+		self.expires[idx as I64]
+	}
+
+	/// Weight stored at node id `idx`.
+	pub fun WeightAt(self, idx: I32) -> I64 {
+		self.weights[idx as I64]
+	}
+
+	/// Previous (more recent) node id, or `-1` at the head.
+	pub fun PrevAt(self, idx: I32) -> I32 {
+		self.prev[idx as I64]
+	}
+
+	/// Next (less recent) node id, or `-1` at the tail.
+	pub fun NextAt(self, idx: I32) -> I32 {
+		self.next[idx as I64]
+	}
+
+	fun LinkFront(var self, idx: I32) {
+		self.prev.Set(idx as I64, -1)
+		self.next.Set(idx as I64, self.head)
+		if self.head != -1 {
+			self.prev.Set(self.head as I64, idx)
+		}
+		self.head = idx
+		if self.tail == -1 {
+			self.tail = idx
+		}
+	}
+
+	fun Unlink(var self, idx: I32) {
+		let p = self.prev[idx as I64]
+		let n = self.next[idx as I64]
+		if p != -1 {
+			self.next.Set(p as I64, n)
+		} else {
+			self.head = n
+		}
+		if n != -1 {
+			self.prev.Set(n as I64, p)
+		} else {
+			self.tail = p
+		}
+	}
+
+	/// Allocates a node at the MRU head, reusing a freed slot when available.
+	pub fun AllocNode(var self, key: String, val: V, expiresAt: I64, weight: I64) -> I32 {
+		var idx: I32 = -1
+		if self.free.Len() > 0 {
+			match self.free.Pop() {
+				.Some(v) => {
+					idx = v
+				}
+				.None => .()
+			}
+		}
+		if idx >= 0 {
+			self.keys.Set(idx as I64, key)
+			self.vals.Set(idx as I64, val)
+			self.expires.Set(idx as I64, expiresAt)
+			self.weights.Set(idx as I64, weight)
+			self.prev.Set(idx as I64, -1)
+			self.next.Set(idx as I64, -1)
+		} else {
+			idx = self.keys.Len() as I32
+			self.keys.Push(key)
+			self.vals.Push(val)
+			self.expires.Push(expiresAt)
+			self.weights.Push(weight)
+			self.prev.Push(-1)
+			self.next.Push(-1)
+		}
+		self.LinkFront(idx)
+		self.len += 1
+		self.totalWeight += weight
+		idx
+	}
+
+	/// Unlinks a node and returns its slot to the free pool.
+	pub fun Remove(var self, idx: I32) {
+		if idx < 0 { return }
+		self.Unlink(idx)
+		self.totalWeight -= self.weights[idx as I64]
+		self.free.Push(idx)
+		self.len -= 1
+	}
+
+	/// Removes and returns the LRU tail node id, or `-1` when empty.
+	pub fun PopBack(var self) -> I32 {
+		let idx = self.tail
+		if idx != -1 {
+			self.Remove(idx)
+		}
+		idx
+	}
+
+	/// Moves an existing node to the MRU head.
+	pub fun MoveToFront(var self, idx: I32) {
+		if idx < 0 || self.head == idx { return }
+		self.Unlink(idx)
+		self.LinkFront(idx)
+	}
+
+	/// Replaces the value and weight of an existing node.
+	pub fun SetVal(var self, idx: I32, val: V, weight: I64) {
+		let old = self.weights[idx as I64]
+		self.vals.Set(idx as I64, val)
+		self.weights.Set(idx as I64, weight)
+		self.totalWeight += weight - old
+	}
+
+	/// Replaces the absolute expiry timestamp of an existing node.
+	pub fun SetExpires(var self, idx: I32, expiresAt: I64) {
+		self.expires.Set(idx as I64, expiresAt)
+	}
+
+	/// Drops all nodes and releases the backing arrays for GC.
+	pub fun Clear(var self) {
+		self.keys = List[String].New()
+		self.vals = List[V].New()
+		self.expires = List[I64].New()
+		self.weights = List[I64].New()
+		self.prev = List[I32].New()
+		self.next = List[I32].New()
+		self.free = List[I32].New()
+		self.head = -1
+		self.tail = -1
+		self.len = 0
+		self.totalWeight = 0
+	}
+}

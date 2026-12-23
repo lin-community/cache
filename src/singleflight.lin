@@ -1,0 +1,114 @@
+//! Singleflight request coalescing: concurrent calls for the same in-flight key
+//! share one loader invocation; failures are broadcast to current waiters and
+//! never cached so the next call retries.
+
+struct Flight[V] {
+	waiters: List[Sender[Result[V, String]]]
+}
+
+struct SingleflightState[V] {
+	lock: Channel[Bool]
+	flights: Map[String, Flight[V]]
+}
+
+/// Coalesces concurrent loader calls per fixed `String` key.
+pub struct Singleflight[V] {
+	state: ^SingleflightState[V]
+}
+
+fun LockSf[V](st: ^SingleflightState[V]) {
+	let sem = (*st).lock
+	_ = <-sem
+}
+
+fun UnlockSf[V](st: ^SingleflightState[V]) {
+	let sem = (*st).lock
+	_ = sem.TrySend(true)
+}
+
+def[V] Singleflight[V] {
+	/// Creates an empty Singleflight group.
+	pub fun New() -> Singleflight[V] {
+		let sem = Channel[Bool].New(1)
+		_ = sem.TrySend(true)
+		let st = box SingleflightState[V]{ lock: sem; flights: Map[String, Flight[V]].New() }
+		Singleflight[V]{ state: st }
+	}
+
+	/// Runs `loader` at most once for concurrent calls sharing `key`.
+	///
+	/// The leader registers the in-flight key and releases the internal lock
+	/// before invoking `loader`; waiters register a `Sender` under the lock,
+	/// release it, and block on a per-call channel for the same `.Ok` / `.Err`.
+	/// Once the leader finishes, the key is removed so later calls (including
+	/// retries after failures) invoke `loader` again.
+	pub fun Do(self, key: String, loader: () -> V ! String) -> V ! String {
+		let st = self.state
+		LockSf(st)
+		let existing = (*st).flights.Get(key)
+		match existing {
+			.Some(flight) => {
+				let ch = Channel[Result[V, String]].New(1)
+				let pair = ch.Split()
+				let tx = pair.0
+				let rx = pair.1
+				var f = flight
+				f.waiters.Push(tx)
+				(*st).flights.Set(key, f)
+				UnlockSf(st)
+				match <-rx {
+					.Some(res) => return res
+					.None => return .Err("singleflight waiter channel closed")
+				}
+			}
+			.None => {
+				let flight = Flight[V]{ waiters: List[Sender[Result[V, String]]].New() }
+				(*st).flights.Set(key, flight)
+				UnlockSf(st)
+				let res = loader()
+				LockSf(st)
+				var waiters = List[Sender[Result[V, String]]].New()
+				match (*st).flights.Get(key) {
+					.Some(f) => {
+						waiters = f.waiters
+					}
+					.None => .()
+				}
+				_ = (*st).flights.Delete(key)
+				UnlockSf(st)
+				for tx in waiters {
+					match tx.TrySend(res) {
+						.Ok => .()
+						.Full => .()
+						.Closed => .()
+					}
+				}
+				return res
+			}
+		}
+	}
+
+	/// Number of keys currently in flight.
+	pub fun InFlightCount(self) -> I64 {
+		let st = self.state
+		LockSf(st)
+		let n = (*st).flights.Len()
+		UnlockSf(st)
+		n
+	}
+
+	/// Number of registered waiters for `key` (0 when not in flight).
+	pub fun WaiterCount(self, key: String) -> I64 {
+		let st = self.state
+		LockSf(st)
+		var n: I64 = 0
+		match (*st).flights.Get(key) {
+			.Some(f) => {
+				n = f.waiters.Len()
+			}
+			.None => .()
+		}
+		UnlockSf(st)
+		n
+	}
+}

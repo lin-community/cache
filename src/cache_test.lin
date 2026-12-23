@@ -1,0 +1,369 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun CTExpectOk[T](t: ^testing.Test, r: T ! CacheError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun CTExpectErrKind[T](t: ^testing.Test, r: T ! CacheError, label: String) -> String {
+	match r {
+		.Ok(_) => {
+			t.Fail(label + ": expected error but got Ok")
+			panic "unreachable"
+		}
+		.Err(e) => e.kind.ToString()
+	}
+}
+
+fun CTPutAt(t: ^testing.Test, c: Cache[I64], key: String, val: I64, ttlMs: I64, weight: I64, nowMs: I64) {
+	match c.SetAt(key, val, ttlMs, weight, nowMs) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("SetAt(" + key + ") failed: " + e.ToString())
+	}
+}
+
+fun CTScanRetained(policy: EvictionPolicy) -> I64 {
+	let opts = CacheOptions{ capacity: 32; policy: policy }
+	let c = match Cache[I64].New(opts) {
+		.Ok(v) => v
+		.Err(_) => return -1
+	}
+	var i: I64 = 0
+	for i < 8 {
+		match c.SetAt("hot" + i.ToString(), i, 0, 1, 0) {
+			.Ok(_) => .()
+			.Err(_) => .()
+		}
+		i += 1
+	}
+	var round: I64 = 0
+	for round < 20 {
+		i = 0
+		for i < 8 {
+			match c.GetAt("hot" + i.ToString(), 0) {
+				.Some(_) => .()
+				.None => .()
+			}
+			i += 1
+		}
+		round += 1
+	}
+	i = 0
+	for i < 500 {
+		match c.SetAt("cold" + i.ToString(), i, 0, 1, 0) {
+			.Ok(_) => .()
+			.Err(_) => .()
+		}
+		i += 1
+	}
+	var retained: I64 = 0
+	i = 0
+	for i < 8 {
+		match c.GetAt("hot" + i.ToString(), 0) {
+			.Some(_) => {
+				retained += 1
+			}
+			.None => .()
+		}
+		i += 1
+	}
+	retained
+}
+
+@Test
+fun TestLruEvictionOrder(t: ^testing.Test) {
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.Lru(3)), "new")
+	CTPutAt(t, c, "a", 1, 0, 1, 0)
+	CTPutAt(t, c, "b", 2, 0, 1, 0)
+	CTPutAt(t, c, "c", 3, 0, 1, 0)
+	match c.GetAt("a", 0) {
+		.Some(v) => t.Equal(v, 1, "a value")
+		.None => t.Fail("a should be present")
+	}
+	CTPutAt(t, c, "d", 4, 0, 1, 0)
+	t.Equal(c.Len(), 3, "len capped at 3")
+	match c.GetAt("b", 0) {
+		.None => .()
+		.Some(_) => t.Fail("b should be evicted as LRU")
+	}
+	match c.GetAt("a", 0) {
+		.Some(v) => t.Equal(v, 1, "a retained")
+		.None => t.Fail("a should be retained")
+	}
+	// Order after get a2 is a,d,c; overwriting c moves it to MRU (c,a,d), then e evicts d.
+	CTPutAt(t, c, "c", 30, 0, 1, 0)
+	CTPutAt(t, c, "e", 5, 0, 1, 0)
+	match c.GetAt("d", 0) {
+		.None => .()
+		.Some(_) => t.Fail("d should be evicted after overwrite + insert")
+	}
+	match c.GetAt("c", 0) {
+		.Some(v) => t.Equal(v, 30, "overwritten value")
+		.None => t.Fail("c should be present")
+	}
+	match c.GetAt("a", 0) {
+		.Some(v) => t.Equal(v, 1, "a retained")
+		.None => t.Fail("a should be present")
+	}
+	let s = c.Stats()
+	t.Equal(s.hits, 4, "hits: a, a2, c, a3")
+	t.Equal(s.misses, 2, "misses: b, d")
+	t.Equal(s.evictions, 2, "evictions: b and d")
+	t.Equal(s.expirations, 0, "no expirations")
+	t.Equal(s.len, 3, "stats len")
+	t.Equal(s.weight, 3, "stats weight")
+}
+
+@Test
+fun TestTtlBoundaryAndZero(t: ^testing.Test) {
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.New(8)), "new")
+	CTPutAt(t, c, "k", 7, 100, 1, 1000)
+	match c.GetAt("k", 1099) {
+		.Some(v) => t.Equal(v, 7, "k live at 1099")
+		.None => t.Fail("k should be live at 1099")
+	}
+	// nowMs == expiresAt is expired.
+	match c.GetAt("k", 1100) {
+		.None => .()
+		.Some(_) => t.Fail("k should expire exactly at expiresAt")
+	}
+	match c.GetAt("k", 1100) {
+		.None => .()
+		.Some(_) => t.Fail("expired entry should be removed")
+	}
+	let s = c.Stats()
+	t.Equal(s.hits, 1, "one hit")
+	t.Equal(s.misses, 2, "two misses")
+	t.Equal(s.expirations, 1, "one expiration")
+	t.Equal(s.len, 0, "expired entry removed from len")
+	t.Equal(s.weight, 0, "expired entry removed from weight")
+
+	// ttl == 0 never expires.
+	CTPutAt(t, c, "forever", 9, 0, 1, 1000)
+	match c.GetAt("forever", 9_000_000_000) {
+		.Some(v) => t.Equal(v, 9, "ttl 0 never expires")
+		.None => t.Fail("ttl 0 must not expire")
+	}
+	// Overwriting with ttl 0 clears a previous expiry.
+	CTPutAt(t, c, "reset", 1, 10, 1, 0)
+	CTPutAt(t, c, "reset", 2, 0, 1, 5)
+	match c.GetAt("reset", 1_000_000) {
+		.Some(v) => t.Equal(v, 2, "overwrite ttl 0 clears expiry")
+		.None => t.Fail("reset entry should never expire")
+	}
+	// Overwriting a live entry with a short TTL expires at the new boundary.
+	CTPutAt(t, c, "short", 5, 50, 1, 100)
+	match c.GetAt("short", 150) {
+		.None => .()
+		.Some(_) => t.Fail("short should expire at 150")
+	}
+}
+
+@Test
+fun TestDeleteClearPurge(t: ^testing.Test) {
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.New(16)), "new")
+	CTPutAt(t, c, "a", 1, 0, 1, 0)
+	CTPutAt(t, c, "b", 2, 10, 2, 0)
+	CTPutAt(t, c, "c", 3, 10, 3, 0)
+	CTPutAt(t, c, "d", 4, 0, 4, 0)
+	t.Assert(c.Delete("a"), "delete existing returns true")
+	t.Assert(!c.Delete("a"), "delete missing returns false")
+	t.Equal(c.Len(), 3, "len after delete")
+	t.Equal(c.Stats().weight, 9, "weight after delete")
+	let purged = c.PurgeExpiredAt(10)
+	t.Equal(purged, 2, "purged b and c at boundary")
+	t.Equal(c.Len(), 1, "only d remains")
+	t.Equal(c.Stats().weight, 4, "weight after purge")
+	match c.GetAt("d", 10) {
+		.Some(v) => t.Equal(v, 4, "d retained")
+		.None => t.Fail("d must remain")
+	}
+	t.Equal(c.PurgeExpiredAt(10), 0, "second purge removes nothing")
+	let s = c.Stats()
+	t.Equal(s.expirations, 2, "two expirations")
+	CTPutAt(t, c, "e", 5, 0, 5, 0)
+	CTPutAt(t, c, "f", 6, 0, 6, 0)
+	c.Clear()
+	t.Equal(c.Len(), 0, "clear empties cache")
+	t.Equal(c.Stats().weight, 0, "clear resets weight")
+	match c.GetAt("e", 0) {
+		.None => .()
+		.Some(_) => t.Fail("e should be gone after clear")
+	}
+	t.Equal(c.Stats().expirations, 2, "cumulative stats preserved across Clear")
+}
+
+@Test
+fun TestTinyLfuScanResistance(t: ^testing.Test) {
+	let lruRetained = CTScanRetained(.Lru)
+	let tinyRetained = CTScanRetained(.TinyLfu)
+	t.Equal(lruRetained, 0, "LRU hot keys evicted by cold scan")
+	t.Equal(tinyRetained, 8, "W-TinyLFU retains all hot keys")
+	t.Assert(tinyRetained > lruRetained, "TinyLFU scan resistance beats LRU")
+}
+
+@Test
+fun TestWeightLimits(t: ^testing.Test) {
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions{ capacity: 10; maxWeight: 100 }), "new")
+	CTPutAt(t, c, "a", 1, 0, 40, 0)
+	CTPutAt(t, c, "b", 2, 0, 40, 0)
+	t.Equal(c.Stats().weight, 80, "weight sum")
+	t.Equal(c.Len(), 2, "two entries")
+	CTPutAt(t, c, "c", 3, 0, 40, 0)
+	t.Equal(c.Len(), 2, "weight cap evicts one entry")
+	t.Equal(c.Stats().weight, 80, "weight remains under cap")
+	match c.GetAt("a", 0) {
+		.None => .()
+		.Some(_) => t.Fail("a should be evicted by weight")
+	}
+	match c.GetAt("b", 0) {
+		.Some(v) => t.Equal(v, 2, "b retained")
+		.None => t.Fail("b should be retained")
+	}
+	// Overwriting b with weight 90 evicts c to stay under maxWeight.
+	CTPutAt(t, c, "b", 20, 0, 90, 0)
+	t.Equal(c.Len(), 1, "overwrite weight evicts other entry")
+	t.Equal(c.Stats().weight, 90, "overwritten weight tracked")
+	match c.GetAt("c", 0) {
+		.None => .()
+		.Some(_) => t.Fail("c should be evicted")
+	}
+	let kinds = c.Stats().evictions
+	t.Equal(kinds, 2, "two weight evictions")
+	// Single entry with weight > maxWeight is rejected before allocation.
+	let over = CTExpectErrKind(t, c.SetAt("big", 1, 0, 101, 0), "oversized weight")
+	t.Equal(over, "limit exceeded", "oversized weight error kind")
+	t.Equal(c.Len(), 1, "oversized entry not stored")
+	t.Equal(c.Stats().weight, 90, "weight unchanged after reject")
+	let neg = CTExpectErrKind(t, c.SetAt("neg", 1, 0, -1, 0), "negative weight")
+	t.Equal(neg, "invalid config", "negative weight error kind")
+
+	// Oversized weight on an empty cache must reject, never spin evicting.
+	let ec = CTExpectOk(t, Cache[I64].New(CacheOptions{ capacity: 4; maxWeight: 50 }), "new empty")
+	t.Equal(CTExpectErrKind(t, ec.SetAt("too", 1, 0, 51, 0), "empty oversized"), "limit exceeded", "empty oversized kind")
+	t.Equal(ec.Len(), 0, "empty cache still empty after reject")
+	CTPutAt(t, ec, "zero", 1, 0, 0, 0)
+	t.Equal(ec.Len(), 1, "zero weight accepted")
+	t.Equal(ec.Stats().weight, 0, "zero weight contributes 0")
+}
+
+@Test
+fun TestMonotonicDefaultGetSet(t: ^testing.Test) {
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.New(8)), "new")
+	match c.Set("k", 123, 50) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Set failed: " + e.ToString())
+	}
+	match c.Get("k") {
+		.Some(v) => t.Equal(v, 123, "Set/Get monotonic immediate hit")
+		.None => t.Fail("k should be present via monotonic default Get")
+	}
+	match c.Set("forever", 7, 0) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Set ttl 0 failed: " + e.ToString())
+	}
+	match c.Get("forever") {
+		.Some(v) => t.Equal(v, 7, "Set ttl 0 live")
+		.None => t.Fail("ttl 0 should not expire via monotonic clock")
+	}
+	t.Equal(CTExpectErrKind(t, c.Set("bad", 1, -1), "Set neg ttl"), "invalid config", "Set negative ttl")
+}
+
+@Test
+fun TestAdversarialConfigKeyAndClock(t: ^testing.Test) {
+	t.Equal(CTExpectErrKind(t, CacheOptions{ capacity: 0 }.Validate(), "cap 0"), "invalid config", "capacity 0")
+	t.Equal(CTExpectErrKind(t, CacheOptions{ capacity: -5 }.Validate(), "cap -5"), "invalid config", "capacity negative")
+	t.Equal(CTExpectErrKind(t, CacheOptions{ maxWeight: -1 }.Validate(), "maxWeight -1"), "invalid config", "maxWeight negative")
+	t.Equal(CTExpectErrKind(t, CacheOptions{ sketchWidth: -1 }.Validate(), "width -1"), "invalid config", "sketchWidth negative")
+	t.Equal(CTExpectErrKind(t, CacheOptions{ sketchWidth: 2_000_000 }.Validate(), "width huge"), "invalid config", "sketchWidth huge")
+	t.Equal(CTExpectErrKind(t, Cache[I64].New(CacheOptions{ capacity: 0 }), "new cap 0"), "invalid config", "New capacity 0")
+
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.New(8)), "new")
+	// Negative ttl rejects and leaves an existing entry untouched.
+	CTPutAt(t, c, "x", 1, 0, 1, 0)
+	t.Equal(CTExpectErrKind(t, c.SetAt("x", 2, -5, 1, 0), "neg ttl overwrite"), "invalid config", "negative ttl overwrite")
+	match c.GetAt("x", 0) {
+		.Some(v) => t.Equal(v, 1, "negative ttl leaves entry untouched")
+		.None => t.Fail("x must remain")
+	}
+}
+
+@Test
+fun TestEmptyKeyAndClockRollback(t: ^testing.Test) {
+	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.New(8)), "new")
+	CTPutAt(t, c, "", 9, 0, 1, 0)
+	match c.GetAt("", 0) {
+		.Some(v) => t.Equal(v, 9, "empty key roundtrip")
+		.None => t.Fail("empty key should be stored as ordinary key")
+	}
+	t.Assert(c.Delete(""), "empty key deletable")
+	match c.GetAt("", 0) {
+		.None => .()
+		.Some(_) => t.Fail("empty key removed")
+	}
+	// Clock rollback (nowMs < insertion time) must not panic or prematurely expire.
+	CTPutAt(t, c, "roll", 1, 100, 1, 1000)
+	match c.GetAt("roll", 0) {
+		.Some(v) => t.Equal(v, 1, "rollback does not expire entry")
+		.None => t.Fail("rollback must not expire roll")
+	}
+	t.Equal(c.PurgeExpiredAt(0), 0, "rollback purge removes nothing")
+	match c.GetAt("roll", 1100) {
+		.None => .()
+		.Some(_) => t.Fail("roll expires at 1100")
+	}
+
+	// Purge mass expiry.
+	let mc = CTExpectOk(t, Cache[I64].New(CacheOptions.New(12000)), "new mass")
+	var i: I64 = 0
+	for i < 10000 {
+		match mc.SetAt("k" + i.ToString(), i, 1, 1, 0) {
+			.Ok(_) => .()
+			.Err(e) => t.Fail("mass set: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(mc.Len(), 10000, "10k entries inserted")
+	t.Equal(mc.Stats().weight, 10000, "10k weight")
+	t.Equal(mc.PurgeExpiredAt(1), 10000, "10k expired purged")
+	t.Equal(mc.Len(), 0, "mass purge empties cache")
+	t.Equal(mc.Stats().weight, 0, "mass purge resets weight")
+	t.Equal(mc.Stats().expirations, 10000, "10k expirations counted")
+	t.Equal(mc.PurgeExpiredAt(1), 0, "second mass purge zero")
+}
+
+@Test
+fun TestSketchDecaySaturation(t: ^testing.Test) {
+	var sk = CountMinSketch.New(8, 4)
+	t.Equal(sk.Width(), 8, "width")
+	t.Equal(sk.Depth(), 4, "depth")
+	t.Equal(sk.SampleSize(), 80, "sample size = width * 10")
+	t.Equal(sk.Estimate(42u64), 0, "empty sketch estimate")
+	var i: I64 = 0
+	for i < 20 {
+		sk.Add(42u64)
+		i += 1
+	}
+	t.Equal(sk.Estimate(42u64), 15, "4-bit counter saturates at 15")
+	sk.Decay()
+	t.Equal(sk.Estimate(42u64), 7, "right shift decay halves 15 to 7")
+	sk.Add(42u64)
+	t.Equal(sk.Estimate(42u64), 8, "increment after decay")
+	sk.Reset()
+	t.Equal(sk.Estimate(42u64), 0, "reset zeroes counters")
+	t.Equal(sk.Adds(), 0, "reset clears adds")
+	var j: I64 = 0
+	for j < 80 {
+		sk.Add(7u64)
+		j += 1
+	}
+	t.Equal(sk.Adds(), 0, "auto decay resets adds at sampleSize")
+	t.Assert(sk.Estimate(7u64) <= 15, "estimate bounded after auto decay")
+}
