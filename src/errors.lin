@@ -4,6 +4,32 @@
 pub enum CacheErrorKind {
 	InvalidConfig
 	LimitExceeded
+	Closed
+	Internal
+}
+
+def CacheErrorKind: Eq {
+	/// Returns true when both error kinds are identical.
+	pub fun Eq(self, other: CacheErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.Internal => match other {
+				.Internal => true
+				_ => false
+			}
+		}
+	}
 }
 
 def CacheErrorKind: ToString {
@@ -11,6 +37,8 @@ def CacheErrorKind: ToString {
 		match self {
 			.InvalidConfig => "invalid config"
 			.LimitExceeded => "limit exceeded"
+			.Closed => "closed"
+			.Internal => "internal"
 		}
 	}
 }

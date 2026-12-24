@@ -26,7 +26,8 @@ Concurrent in-memory cache with fixed `String` keys and generic values.
 - `pub fun Cache.Clear(self)` — Drops all entries and resets the TinyLFU sketch (cumulative stats remain).
 - `pub fun Cache.Len(self) -> I64` — Current number of live entries.
 - `pub fun Cache.Stats(self) -> CacheStats` — Returns cumulative counters plus current `len` and `weight`.
-- `pub enum CacheErrorKind { InvalidConfig LimitExceeded }` — Error category returned by fallible `cache` APIs.
+- `pub enum CacheErrorKind { InvalidConfig LimitExceeded Closed Internal }` — Error category returned by fallible `cache` APIs.
+- `pub fun CacheErrorKind.Eq(self, other: CacheErrorKind) -> Bool` — Returns true when both error kinds are identical.
 - `pub fun CacheErrorKind.ToString(self) -> String`
 - `pub struct CacheError { pub kind: CacheErrorKind pub message: String }` — Structured error returned by fallible `cache` operations.
 - `pub fun CacheError.New(kind: CacheErrorKind, message: String) -> CacheError` — Creates an error with an explicit kind and human-readable message.
@@ -53,7 +54,7 @@ Concurrent in-memory cache with fixed `String` keys and generic values.
 - `pub fun Lru.Clear(var self)` — Drops all nodes and releases the backing arrays for GC.
 - `pub struct Singleflight[V] { /* private fields */ }` — Coalesces concurrent loader calls per fixed `String` key.
 - `pub fun Singleflight.New() -> Singleflight[V]` — Creates an empty Singleflight group.
-- `pub fun Singleflight.Do(self, key: String, loader: Func()->Result[V,String]) -> Result[V,String]` — Runs `loader` at most once for concurrent calls sharing `key`.
+- `pub fun Singleflight.Do(self, key: String, loader: Func()->Result[V,CacheError]) -> Result[V,CacheError]` — Runs `loader` at most once for concurrent calls sharing `key`.
 - `pub fun Singleflight.InFlightCount(self) -> I64` — Number of keys currently in flight.
 - `pub fun Singleflight.WaiterCount(self, key: String) -> I64` — Number of registered waiters for `key` (0 when not in flight).
 - `pub struct CountMinSketch { /* private fields */ }` — Fixed-size 4-bit Count-Min Sketch (two counters per byte) with periodic halving.

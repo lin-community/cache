@@ -42,10 +42,10 @@ fun Demo(t: ^testing.Test) {
 
 fun Coalesce(t: ^testing.Test) {
 	let sf = Singleflight[I64].New()
-	let loader: () -> I64 ! String = () => .Ok(7)
+	let loader: () -> I64 ! CacheError = () => .Ok(7)
 	match sf.Do("cold-key", loader) {
 		.Ok(v) => t.Equal(v, 7, "loader value")
-		.Err(e) => t.Fail("singleflight failed: " + e)
+		.Err(e) => t.Fail("singleflight failed: " + e.ToString())
 	}
 }
 ```
@@ -54,7 +54,7 @@ fun Coalesce(t: ^testing.Test) {
 
 ### Errors (`cache.CacheError`)
 
-`CacheErrorKind`: `.InvalidConfig`, `.LimitExceeded`.
+`CacheErrorKind`: `.InvalidConfig`, `.LimitExceeded`, `.Closed`, `.Internal`.
 
 `CacheError.New(kind, message)` / `err.Kind()` / `err.ToString()`.
 
@@ -113,7 +113,7 @@ A `Cache[V]` handle uses fixed `String` keys (`Map[String, I32]`) and is shareab
 | Method | Description |
 | --- | --- |
 | `Singleflight[V].New() -> Singleflight[V]` | Create a coalescing group. |
-| `Do(key, loader: () -> V ! String) -> V ! String` | Leader runs `loader` outside the lock; concurrent callers for the same key register a waiter `Sender` and receive the same result. |
+| `Do(key, loader: () -> V ! CacheError) -> V ! CacheError` | Leader runs `loader` outside the lock; concurrent callers for the same key register a waiter `Sender` and receive the same result. |
 | `InFlightCount() -> I64` | Number of keys currently in flight. |
 | `WaiterCount(key) -> I64` | Number of registered waiters for `key`. |
 

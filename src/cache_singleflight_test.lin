@@ -3,20 +3,27 @@
 import std.testing
 import std.time
 
-fun SfExpectOk(t: ^testing.Test, r: I64 ! String, label: String) -> I64 {
+fun SfExpectOk(t: ^testing.Test, r: I64 ! CacheError, label: String) -> I64 {
 	match r {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(label + ": " + e)
+			t.Fail(label + ": " + e.ToString())
 			0
 		}
 	}
 }
 
-fun SfErrText(r: I64 ! String) -> String {
+fun SfErrKind(r: I64 ! CacheError) -> String {
 	match r {
 		.Ok(_) => "ok"
-		.Err(e) => e
+		.Err(e) => e.kind.ToString()
+	}
+}
+
+fun SfErrMessage(r: I64 ! CacheError) -> String {
+	match r {
+		.Ok(_) => "ok"
+		.Err(e) => e.message
 	}
 }
 
@@ -49,7 +56,7 @@ fun TestSingleflight8WaitersCoalesce(t: ^testing.Test) {
 	let sf = Singleflight[I64].New()
 	let calls = Mutex[I64].New(0)
 	let gate = Channel[Bool].New(1)
-	let loader: () -> Result[I64, String] = () => {
+	let loader: () -> Result[I64, CacheError] = () => {
 		calls.With((c) => {
 			*c = *c + 1
 		})
@@ -87,12 +94,12 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 	let sf = Singleflight[I64].New()
 	let calls = Mutex[I64].New(0)
 	let gate = Channel[Bool].New(1)
-	let failingLoader: () -> Result[I64, String] = () => {
+	let failingLoader: () -> Result[I64, CacheError] = () => {
 		calls.With((c) => {
 			*c = *c + 1
 		})
 		_ = <-gate
-		.Err("boom")
+		.Err(CacheError.New(.Internal, "boom"))
 	}
 	let tasks: List[Task[I64]] = []
 	var w: I64 = 0
@@ -103,7 +110,7 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 			let r = sfRef.Do("fail", loaderRef)
 			match r {
 				.Ok(_) => 0
-				.Err(e) => if e == "boom" { 1 } else { 0 }
+				.Err(e) => if e.kind == .Internal && e.message == "boom" { 1 } else { 0 }
 			}
 		})
 		w += 1
@@ -120,7 +127,7 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 
 	// Retry after failure invokes the loader again and succeeds.
 	let retryCalls = Mutex[I64].New(0)
-	let goodLoader: () -> Result[I64, String] = () => {
+	let goodLoader: () -> Result[I64, CacheError] = () => {
 		retryCalls.With((c) => {
 			*c = *c + 1
 		})
@@ -140,7 +147,7 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 fun TestSingleflightEmptyKeyAccepted(t: ^testing.Test) {
 	let sf = Singleflight[I64].New()
 	let calls = Mutex[I64].New(0)
-	let loader: () -> Result[I64, String] = () => {
+	let loader: () -> Result[I64, CacheError] = () => {
 		calls.With((c) => {
 			*c = *c + 1
 		})
@@ -150,6 +157,7 @@ fun TestSingleflightEmptyKeyAccepted(t: ^testing.Test) {
 	t.Equal(v, 5, "empty key ordinary String key")
 	t.Equal(calls.Get(), 1, "loader invoked once")
 	t.Equal(sf.InFlightCount(), 0, "no pending flight")
-	let err = SfErrText(sf.Do("", () => .Err("bad")))
-	t.Equal(err, "bad", "loader error propagates as String")
+	let errRes = sf.Do("", () => .Err(CacheError.New(.Internal, "bad")))
+	t.Equal(SfErrKind(errRes), "internal", "loader error kind propagates")
+	t.Equal(SfErrMessage(errRes), "bad", "loader error message propagates")
 }

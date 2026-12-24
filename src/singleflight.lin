@@ -3,7 +3,7 @@
 //! never cached so the next call retries.
 
 struct Flight[V] {
-	waiters: List[Sender[Result[V, String]]]
+	waiters: List[Sender[Result[V, CacheError]]]
 }
 
 struct SingleflightState[V] {
@@ -42,13 +42,13 @@ def[V] Singleflight[V] {
 	/// release it, and block on a per-call channel for the same `.Ok` / `.Err`.
 	/// Once the leader finishes, the key is removed so later calls (including
 	/// retries after failures) invoke `loader` again.
-	pub fun Do(self, key: String, loader: () -> V ! String) -> V ! String {
+	pub fun Do(self, key: String, loader: () -> V ! CacheError) -> V ! CacheError {
 		let st = self.state
 		LockSf(st)
 		let existing = (*st).flights.Get(key)
 		match existing {
 			.Some(flight) => {
-				let ch = Channel[Result[V, String]].New(1)
+				let ch = Channel[Result[V, CacheError]].New(1)
 				let pair = ch.Split()
 				let tx = pair.0
 				let rx = pair.1
@@ -58,16 +58,16 @@ def[V] Singleflight[V] {
 				UnlockSf(st)
 				match <-rx {
 					.Some(res) => return res
-					.None => return .Err("singleflight waiter channel closed")
+					.None => return .Err(CacheError.New(.Closed, "singleflight waiter channel closed"))
 				}
 			}
 			.None => {
-				let flight = Flight[V]{ waiters: List[Sender[Result[V, String]]].New() }
+				let flight = Flight[V]{ waiters: List[Sender[Result[V, CacheError]]].New() }
 				(*st).flights.Set(key, flight)
 				UnlockSf(st)
 				let res = loader()
 				LockSf(st)
-				var waiters = List[Sender[Result[V, String]]].New()
+				var waiters = List[Sender[Result[V, CacheError]]].New()
 				match (*st).flights.Get(key) {
 					.Some(f) => {
 						waiters = f.waiters

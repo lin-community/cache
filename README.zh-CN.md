@@ -42,10 +42,10 @@ fun Demo(t: ^testing.Test) {
 
 fun Coalesce(t: ^testing.Test) {
 	let sf = Singleflight[I64].New()
-	let loader: () -> I64 ! String = () => .Ok(7)
+	let loader: () -> I64 ! CacheError = () => .Ok(7)
 	match sf.Do("cold-key", loader) {
 		.Ok(v) => t.Equal(v, 7, "loader value")
-		.Err(e) => t.Fail("singleflight failed: " + e)
+		.Err(e) => t.Fail("singleflight failed: " + e.ToString())
 	}
 }
 ```
@@ -54,7 +54,7 @@ fun Coalesce(t: ^testing.Test) {
 
 ### 错误（`cache.CacheError`）
 
-`CacheErrorKind`：`.InvalidConfig`、`.LimitExceeded`。
+`CacheErrorKind`：`.InvalidConfig`、`.LimitExceeded`、`.Closed`、`.Internal`。
 
 `CacheError.New(kind, message)` / `err.Kind()` / `err.ToString()`。
 
@@ -113,7 +113,7 @@ pub struct CacheOptions {
 | 方法 | 说明 |
 | --- | --- |
 | `Singleflight[V].New() -> Singleflight[V]` | 创建请求合并组。 |
-| `Do(key, loader: () -> V ! String) -> V ! String` | Leader 在锁外执行 `loader`；同 key 并发调用者注册等待者 `Sender` 并接收同一结果。 |
+| `Do(key, loader: () -> V ! CacheError) -> V ! CacheError` | Leader 在锁外执行 `loader`；同 key 并发调用者注册等待者 `Sender` 并接收同一结果。 |
 | `InFlightCount() -> I64` | 当前在途 key 数量。 |
 | `WaiterCount(key) -> I64` | 指定 key 已注册等待者数量。 |
 
