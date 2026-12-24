@@ -1,0 +1,85 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Concurrent in-memory cache with fixed `String` keys and generic values.
+- `pub struct Cache[V] { /* private fields */ }` — Thread-safe bounded cache handle. Cloning the handle shares the same state.
+- `pub fun Cache.New(opts: CacheOptions) -> Result[Cache[V],CacheError]` — Validates `opts` and creates an empty concurrent cache.
+- `pub fun Cache.Get(self, key: String) -> Option[V]` — Looks up `key` using the monotonic clock.
+- `pub fun Cache.GetAt(self, key: String, nowMs: I64) -> Option[V]` — Deterministic lookup at `nowMs`; entries expire when `nowMs >= expiresAt`.
+- `pub fun Cache.Set(self, key: String, val: V, ttlMs: I64) -> Result[Unit,CacheError]` — Inserts or overwrites `key` with unit weight using the monotonic clock.
+- `pub fun Cache.SetAt(self, key: String, val: V, ttlMs: I64, weight: I64, nowMs: I64) -> Result[Unit,CacheError]` — Deterministic insert/overwrite. `ttlMs == 0` never expires; `ttlMs < 0`
+- `pub fun Cache.Delete(self, key: String) -> Bool` — Deletes `key`, returning `true` when a live entry was removed.
+- `pub fun Cache.PurgeExpiredAt(self, nowMs: I64) -> I64` — Removes all entries expired at `nowMs`, returning the number purged.
+- `pub fun Cache.Clear(self)` — Drops all entries and resets the TinyLFU sketch (cumulative stats remain).
+- `pub fun Cache.Len(self) -> I64` — Current number of live entries.
+- `pub fun Cache.Stats(self) -> CacheStats` — Returns cumulative counters plus current `len` and `weight`.
+- `pub enum CacheErrorKind { InvalidConfig LimitExceeded }` — Error category returned by fallible `cache` APIs.
+- `pub fun CacheErrorKind.ToString(self) -> String`
+- `pub struct CacheError { pub kind: CacheErrorKind pub message: String }` — Structured error returned by fallible `cache` operations.
+- `pub fun CacheError.New(kind: CacheErrorKind, message: String) -> CacheError` — Creates an error with an explicit kind and human-readable message.
+- `pub fun CacheError.Kind(self) -> CacheErrorKind` — Returns the structured error kind.
+- `pub fun CacheError.ToString(self) -> String` — Returns a single-line diagnostic prefixed with `"cache: "`.
+- `pub struct Lru[V] { /* private fields */ }` — Flat-arena LRU list with generic value payloads and per-entry metadata.
+- `pub fun Lru.New() -> Lru[V]` — Creates an empty LRU arena.
+- `pub fun Lru.Len(self) -> I64` — Number of live nodes.
+- `pub fun Lru.TotalWeight(self) -> I64` — Sum of weights of live nodes.
+- `pub fun Lru.Head(self) -> I32` — Most-recently-used node id, or `-1` when empty.
+- `pub fun Lru.Tail(self) -> I32` — Least-recently-used node id, or `-1` when empty.
+- `pub fun Lru.KeyAt(self, idx: I32) -> String` — Key stored at node id `idx`.
+- `pub fun Lru.ValAt(self, idx: I32) -> V` — Value stored at node id `idx`.
+- `pub fun Lru.ExpiresAt(self, idx: I32) -> I64` — Absolute expiry timestamp in ms (`I64_MAX` means never expire).
+- `pub fun Lru.WeightAt(self, idx: I32) -> I64` — Weight stored at node id `idx`.
+- `pub fun Lru.PrevAt(self, idx: I32) -> I32` — Previous (more recent) node id, or `-1` at the head.
+- `pub fun Lru.NextAt(self, idx: I32) -> I32` — Next (less recent) node id, or `-1` at the tail.
+- `pub fun Lru.AllocNode(var self, key: String, val: V, expiresAt: I64, weight: I64) -> I32` — Allocates a node at the MRU head, reusing a freed slot when available.
+- `pub fun Lru.Remove(var self, idx: I32)` — Unlinks a node and returns its slot to the free pool.
+- `pub fun Lru.PopBack(var self) -> I32` — Removes and returns the LRU tail node id, or `-1` when empty.
+- `pub fun Lru.MoveToFront(var self, idx: I32)` — Moves an existing node to the MRU head.
+- `pub fun Lru.SetVal(var self, idx: I32, val: V, weight: I64)` — Replaces the value and weight of an existing node.
+- `pub fun Lru.SetExpires(var self, idx: I32, expiresAt: I64)` — Replaces the absolute expiry timestamp of an existing node.
+- `pub fun Lru.Clear(var self)` — Drops all nodes and releases the backing arrays for GC.
+- `pub struct Singleflight[V] { /* private fields */ }` — Coalesces concurrent loader calls per fixed `String` key.
+- `pub fun Singleflight.New() -> Singleflight[V]` — Creates an empty Singleflight group.
+- `pub fun Singleflight.Do(self, key: String, loader: Func()->Result[V,String]) -> Result[V,String]` — Runs `loader` at most once for concurrent calls sharing `key`.
+- `pub fun Singleflight.InFlightCount(self) -> I64` — Number of keys currently in flight.
+- `pub fun Singleflight.WaiterCount(self, key: String) -> I64` — Number of registered waiters for `key` (0 when not in flight).
+- `pub struct CountMinSketch { /* private fields */ }` — Fixed-size 4-bit Count-Min Sketch (two counters per byte) with periodic halving.
+- `pub fun CountMinSketch.New(width: I64, depth: I64) -> CountMinSketch` — Creates a sketch with `width` counters per row and `depth` rows.
+- `pub fun CountMinSketch.Width(self) -> I64` — Number of counters per row.
+- `pub fun CountMinSketch.Depth(self) -> I64` — Number of rows.
+- `pub fun CountMinSketch.SampleSize(self) -> I64` — Number of increments before the next decay sweep.
+- `pub fun CountMinSketch.Adds(self) -> I64` — Current increment count since the last decay sweep.
+- `pub fun CountMinSketch.Estimate(self, hash: U64) -> I64` — Returns the minimum 4-bit counter across all rows for `hash`.
+- `pub fun CountMinSketch.Add(var self, hash: U64)` — Records one access for `hash`, saturating counters at 15 and decaying
+- `pub fun CountMinSketch.Decay(var self)` — Right-shifts every 4-bit counter by one (halves all frequencies).
+- `pub fun CountMinSketch.Reset(var self)` — Zeroes all counters and resets the decay counter.
+- `pub const DEFAULT_CAPACITY: I64` — Default maximum number of entries held by a cache.
+- `pub const DEFAULT_MAX_WEIGHT: I64` — Default maximum total weight (`0` = only entry count is limited).
+- `pub const DEFAULT_SKETCH_WIDTH: I64` — Default number of 4-bit Count-Min Sketch counters per row (`0` = auto).
+- `pub const DEFAULT_SKETCH_DEPTH: I64` — Fixed number of rows in the TinyLFU Count-Min Sketch.
+- `pub const MAX_SKETCH_WIDTH: I64` — Upper bound on explicit sketch width to keep pre-allocation bounded.
+- `pub const MAX_SKETCH_DEPTH: I64` — Upper bound on sketch depth.
+- `pub enum EvictionPolicy { Lru TinyLfu }` — Admission / eviction policy used by a `Cache`.
+- `pub fun EvictionPolicy.ToString(self) -> String`
+- `pub struct CacheOptions { pub capacity: I64 pub maxWeight: I64 pub policy: EvictionPolicy pub sketchWidth: I64 }` — Configuration for constructing a `Cache`.
+- `pub fun CacheOptions.Default() -> CacheOptions` — Returns default options (`capacity = 1024`, LRU policy, no weight cap).
+- `pub fun CacheOptions.New(capacity: I64) -> CacheOptions` — Creates options with the given entry capacity and defaults for the rest.
+- `pub fun CacheOptions.Lru(capacity: I64) -> CacheOptions` — Creates LRU options with the given entry capacity.
+- `pub fun CacheOptions.TinyLfu(capacity: I64) -> CacheOptions` — Creates W-TinyLFU options with the given entry capacity.
+- `pub fun CacheOptions.Validate(self) -> Result[Unit,CacheError]` — Validates all configuration fields, returning `.InvalidConfig` on violation.
+- `pub struct CacheStats { pub hits: I64 pub misses: I64 pub evictions: I64 pub expirations: I64 pub len: I64 pub weight: I64 }` — Cumulative counters plus current occupancy returned by `Cache.Stats()`.
+- `pub fun CacheStats.Zero() -> CacheStats` — Returns a zeroed statistics snapshot.
+
