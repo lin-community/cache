@@ -43,15 +43,23 @@ fun IsExpired(expiresAt: I64, nowMs: I64) -> Bool {
 }
 
 fun ComputeExpiry(ttlMs: I64, nowMs: I64) -> I64 {
-	if ttlMs == 0 { return NO_EXPIRY }
-	if nowMs > NO_EXPIRY - ttlMs { return NO_EXPIRY }
+	if ttlMs == 0 {
+		return NO_EXPIRY
+	}
+	if nowMs > NO_EXPIRY - ttlMs {
+		return NO_EXPIRY
+	}
 	nowMs + ttlMs
 }
 
 fun AutoSketchWidth(capacity: I64) -> I64 {
-	if capacity > 16384 { return 65536 }
+	if capacity > 16384 {
+		return 65536
+	}
 	let w = capacity * 4
-	if w < 64 { return 64 }
+	if w < 64 {
+		return 64
+	}
 	w
 }
 
@@ -67,20 +75,28 @@ fun UnlockState[V](st: ^CacheState[V]) {
 
 fun WeightWouldExceed[V](st: ^CacheState[V], weight: I64) -> Bool {
 	let maxW = (*st).opts.maxWeight
-	if maxW <= 0 { return false }
+	if maxW <= 0 {
+		return false
+	}
 	let total = (*st).lru.TotalWeight()
-	if total > maxW { return true }
+	if total > maxW {
+		return true
+	}
 	weight > maxW - total
 }
 
 fun NeedsRoomFor[V](st: ^CacheState[V], weight: I64) -> Bool {
-	if (*st).lru.Len() >= (*st).opts.capacity { return true }
+	if (*st).lru.Len() >= (*st).opts.capacity {
+		return true
+	}
 	WeightWouldExceed(st, weight)
 }
 
 fun EvictTailLocked[V](st: ^CacheState[V]) -> Bool {
 	let tail = (*st).lru.Tail()
-	if tail == -1 { return false }
+	if tail == -1 {
+		return false
+	}
 	let victimKey = (*st).lru.KeyAt(tail)
 	_ = (*st).index.Delete(victimKey)
 	(*st).lru.Remove(tail)
@@ -127,7 +143,9 @@ fun SetAtLocked[V](st: ^CacheState[V], key: String, val: V, expiresAt: I64, weig
 			let maxW = (*st).opts.maxWeight
 			for maxW > 0 && weight > maxW - base && (*st).lru.Len() > 1 {
 				let tail = (*st).lru.Tail()
-				if tail == -1 { break }
+				if tail == -1 {
+					break
+				}
 				let victimKey = (*st).lru.KeyAt(tail)
 				let victimWeight = (*st).lru.WeightAt(tail)
 				_ = (*st).index.Delete(victimKey)
@@ -157,7 +175,9 @@ fun SetAtLocked[V](st: ^CacheState[V], key: String, val: V, expiresAt: I64, weig
 				}
 			}
 			for NeedsRoomFor(st, weight) {
-				if !EvictTailLocked(st) { break }
+				if !EvictTailLocked(st) {
+					break
+				}
 			}
 			let node = (*st).lru.AllocNode(key, val, expiresAt, weight)
 			(*st).index.Set(key, node)
@@ -188,7 +208,11 @@ def[V] Cache[V] {
 		try opts.Validate()
 		let sem = Channel[Bool].New(1)
 		_ = sem.TrySend(true)
-		let width = if opts.sketchWidth == 0 { AutoSketchWidth(opts.capacity) } else { opts.sketchWidth }
+		let width = if opts.sketchWidth == 0 {
+			AutoSketchWidth(opts.capacity)
+		} else {
+			opts.sketchWidth
+		}
 		let st = box CacheState[V]{
 			lock: sem
 			opts: opts

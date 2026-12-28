@@ -247,7 +247,11 @@ fun TestWeightLimits(t: ^testing.Test) {
 
 	// Oversized weight on an empty cache must reject, never spin evicting.
 	let ec = CTExpectOk(t, Cache[I64].New(CacheOptions{ capacity: 4; maxWeight: 50 }), "new empty")
-	t.Equal(CTExpectErrKind(t, ec.SetAt("too", 1, 0, 51, 0), "empty oversized"), "limit exceeded", "empty oversized kind")
+	t.Equal(
+		CTExpectErrKind(t, ec.SetAt("too", 1, 0, 51, 0), "empty oversized"),
+		"limit exceeded",
+		"empty oversized kind",
+	)
 	t.Equal(ec.Len(), 0, "empty cache still empty after reject")
 	CTPutAt(t, ec, "zero", 1, 0, 0, 0)
 	t.Equal(ec.Len(), 1, "zero weight accepted")
@@ -279,16 +283,40 @@ fun TestMonotonicDefaultGetSet(t: ^testing.Test) {
 @Test
 fun TestAdversarialConfigKeyAndClock(t: ^testing.Test) {
 	t.Equal(CTExpectErrKind(t, CacheOptions{ capacity: 0 }.Validate(), "cap 0"), "invalid config", "capacity 0")
-	t.Equal(CTExpectErrKind(t, CacheOptions{ capacity: -5 }.Validate(), "cap -5"), "invalid config", "capacity negative")
-	t.Equal(CTExpectErrKind(t, CacheOptions{ maxWeight: -1 }.Validate(), "maxWeight -1"), "invalid config", "maxWeight negative")
-	t.Equal(CTExpectErrKind(t, CacheOptions{ sketchWidth: -1 }.Validate(), "width -1"), "invalid config", "sketchWidth negative")
-	t.Equal(CTExpectErrKind(t, CacheOptions{ sketchWidth: 2_000_000 }.Validate(), "width huge"), "invalid config", "sketchWidth huge")
-	t.Equal(CTExpectErrKind(t, Cache[I64].New(CacheOptions{ capacity: 0 }), "new cap 0"), "invalid config", "New capacity 0")
+	t.Equal(
+		CTExpectErrKind(t, CacheOptions{ capacity: -5 }.Validate(), "cap -5"),
+		"invalid config",
+		"capacity negative",
+	)
+	t.Equal(
+		CTExpectErrKind(t, CacheOptions{ maxWeight: -1 }.Validate(), "maxWeight -1"),
+		"invalid config",
+		"maxWeight negative",
+	)
+	t.Equal(
+		CTExpectErrKind(t, CacheOptions{ sketchWidth: -1 }.Validate(), "width -1"),
+		"invalid config",
+		"sketchWidth negative",
+	)
+	t.Equal(
+		CTExpectErrKind(t, CacheOptions{ sketchWidth: 2_000_000 }.Validate(), "width huge"),
+		"invalid config",
+		"sketchWidth huge",
+	)
+	t.Equal(
+		CTExpectErrKind(t, Cache[I64].New(CacheOptions{ capacity: 0 }), "new cap 0"),
+		"invalid config",
+		"New capacity 0",
+	)
 
 	let c = CTExpectOk(t, Cache[I64].New(CacheOptions.New(8)), "new")
 	// Negative ttl rejects and leaves an existing entry untouched.
 	CTPutAt(t, c, "x", 1, 0, 1, 0)
-	t.Equal(CTExpectErrKind(t, c.SetAt("x", 2, -5, 1, 0), "neg ttl overwrite"), "invalid config", "negative ttl overwrite")
+	t.Equal(
+		CTExpectErrKind(t, c.SetAt("x", 2, -5, 1, 0), "neg ttl overwrite"),
+		"invalid config",
+		"negative ttl overwrite",
+	)
 	match c.GetAt("x", 0) {
 		.Some(v) => t.Equal(v, 1, "negative ttl leaves entry untouched")
 		.None => t.Fail("x must remain")

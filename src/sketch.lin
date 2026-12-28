@@ -70,11 +70,11 @@ def CountMinSketch {
 	@NoGC
 	fun Mix(x: U64, row: I64) -> U64 {
 		var h = x ^ row as U64 * 0x9E3779B97F4A7C15u64
-		h = h ^ h >> 30
+		h = h ^ (h >> 30)
 		h = h * 0xBF58476D1CE4E5B9u64
-		h = h ^ h >> 27
+		h = h ^ (h >> 27)
 		h = h * 0x94D049BB133111EBu64
-		h ^ h >> 31
+		h ^ (h >> 31)
 	}
 
 	@NoGC
@@ -92,7 +92,11 @@ def CountMinSketch {
 			let col = (h % self.width as U64) as I64
 			let byteIdx = self.RowOffset(r) + col / 2
 			let b = self.bytes[byteIdx]
-			let v = if col % 2 == 0 { (b & 0x0F) as I64 } else { (b >> 4 & 0x0F) as I64 }
+			let v = if col % 2 == 0 {
+				(b & 0x0F) as I64
+			} else {
+				((b >> 4) & 0x0F) as I64
+			}
 			if v < minV {
 				minV = v
 			}
@@ -114,12 +118,12 @@ def CountMinSketch {
 			if col % 2 == 0 {
 				let v = (b & 0x0F) as I64
 				if v < 15 {
-					self.bytes.Set(byteIdx, (b & 0xF0 | (v + 1) as U8) as U8)
+					self.bytes.Set(byteIdx, ((b & 0xF0) | ((v + 1) as U8)) as U8)
 				}
 			} else {
-				let v = (b >> 4 & 0x0F) as I64
+				let v = ((b >> 4) & 0x0F) as I64
 				if v < 15 {
-					self.bytes.Set(byteIdx, (b & 0x0F | (v + 1) as U8 << 4) as U8)
+					self.bytes.Set(byteIdx, ((b & 0x0F) | (((v + 1) as U8) << 4)) as U8)
 				}
 			}
 			r += 1
@@ -138,9 +142,9 @@ def CountMinSketch {
 		let n = self.bytes.Len()
 		for i < n {
 			let b = self.bytes[i]
-			let lo = (b & 0x0F) >> 1 & 0x0F
-			let hi = b >> 4 >> 1 & 0x0F
-			self.bytes.Set(i, (lo | hi << 4) as U8)
+			let lo = ((b & 0x0F) >> 1) & 0x0F
+			let hi = (b >> 4 >> 1) & 0x0F
+			self.bytes.Set(i, (lo | (hi << 4)) as U8)
 			i += 1
 		}
 	}

@@ -149,7 +149,9 @@ def[V] Lru[V] {
 
 	/// Unlinks a node and returns its slot to the free pool.
 	pub fun Remove(var self, idx: I32) {
-		if idx < 0 { return }
+		if idx < 0 {
+			return
+		}
 		self.Unlink(idx)
 		self.totalWeight -= self.weights[idx as I64]
 		self.free.Push(idx)
@@ -167,7 +169,9 @@ def[V] Lru[V] {
 
 	/// Moves an existing node to the MRU head.
 	pub fun MoveToFront(var self, idx: I32) {
-		if idx < 0 || self.head == idx { return }
+		if idx < 0 || self.head == idx {
+			return
+		}
 		self.Unlink(idx)
 		self.LinkFront(idx)
 	}

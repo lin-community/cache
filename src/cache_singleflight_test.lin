@@ -57,9 +57,9 @@ fun TestSingleflight8WaitersCoalesce(t: ^testing.Test) {
 	let calls = Mutex[I64].New(0)
 	let gate = Channel[Bool].New(1)
 	let loader: () -> Result[I64, CacheError] = () => {
-		calls.With((c) => {
+		calls.With { c =>
 			*c = *c + 1
-		})
+		}
 		_ = <-gate
 		.Ok(42)
 	}
@@ -95,9 +95,9 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 	let calls = Mutex[I64].New(0)
 	let gate = Channel[Bool].New(1)
 	let failingLoader: () -> Result[I64, CacheError] = () => {
-		calls.With((c) => {
+		calls.With { c =>
 			*c = *c + 1
-		})
+		}
 		_ = <-gate
 		.Err(CacheError.New(.Internal, "boom"))
 	}
@@ -110,7 +110,11 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 			let r = sfRef.Do("fail", loaderRef)
 			match r {
 				.Ok(_) => 0
-				.Err(e) => if e.kind == .Internal && e.message == "boom" { 1 } else { 0 }
+				.Err(e) => if e.kind == .Internal && e.message == "boom" {
+					1
+				} else {
+					0
+				}
 			}
 		})
 		w += 1
@@ -128,9 +132,9 @@ fun TestSingleflightErrorPropagationAndRetry(t: ^testing.Test) {
 	// Retry after failure invokes the loader again and succeeds.
 	let retryCalls = Mutex[I64].New(0)
 	let goodLoader: () -> Result[I64, CacheError] = () => {
-		retryCalls.With((c) => {
+		retryCalls.With { c =>
 			*c = *c + 1
-		})
+		}
 		.Ok(99)
 	}
 	let r2 = SfExpectOk(t, sf.Do("fail", goodLoader), "retry after failure")
@@ -148,16 +152,16 @@ fun TestSingleflightEmptyKeyAccepted(t: ^testing.Test) {
 	let sf = Singleflight[I64].New()
 	let calls = Mutex[I64].New(0)
 	let loader: () -> Result[I64, CacheError] = () => {
-		calls.With((c) => {
+		calls.With { c =>
 			*c = *c + 1
-		})
+		}
 		.Ok(5)
 	}
 	let v = SfExpectOk(t, sf.Do("", loader), "empty key")
 	t.Equal(v, 5, "empty key ordinary String key")
 	t.Equal(calls.Get(), 1, "loader invoked once")
 	t.Equal(sf.InFlightCount(), 0, "no pending flight")
-	let errRes = sf.Do("", () => .Err(CacheError.New(.Internal, "bad")))
+	let errRes = sf.Do("", => .Err(CacheError.New(.Internal, "bad")))
 	t.Equal(SfErrKind(errRes), "internal", "loader error kind propagates")
 	t.Equal(SfErrMessage(errRes), "bad", "loader error message propagates")
 }

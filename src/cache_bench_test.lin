@@ -36,14 +36,14 @@ fun BenchCacheGetHit(b: ^testing.Bench) {
 		i += 1
 	}
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % keys.Len()
 		match c.GetAt(keys[idx], 0) {
 			.Some(v) => b.Keep(v)
 			.None => panic "BenchCacheGetHit: preloaded key missing"
 		}
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -52,14 +52,14 @@ fun BenchCacheSetEvict(b: ^testing.Bench) {
 	let c = BenchCacheNew(CacheOptions.Lru(64))
 	let keys = BenchCacheKeys("set:", 256)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % keys.Len()
 		match c.SetAt(keys[idx], counter[0], 0, 1, 0) {
 			.Ok(_) => b.Keep(true)
 			.Err(e) => panic ("BenchCacheSetEvict: " + e.ToString())
 		}
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 	b.Keep(c.Len())
 }
@@ -69,7 +69,7 @@ fun BenchTinyLfuMix10k(b: ^testing.Bench) {
 	let c = BenchCacheNew(CacheOptions{ capacity: 512; policy: .TinyLfu })
 	let keys = BenchCacheKeys("mix:", 1024)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		var sink: I64 = 0
 		var j: I64 = 0
 		for j < 10000 {
@@ -92,7 +92,7 @@ fun BenchTinyLfuMix10k(b: ^testing.Bench) {
 		}
 		b.Keep(sink)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -100,7 +100,7 @@ fun BenchTinyLfuMix10k(b: ^testing.Bench) {
 fun BenchPurgeExpired10k(b: ^testing.Bench) {
 	let c = BenchCacheNew(CacheOptions.Lru(10000))
 	let keys = BenchCacheKeys("exp:", 10000)
-	b.Iter(() => {
+	b.Iter { =>
 		var i: I64 = 0
 		for i < keys.Len() {
 			match c.SetAt(keys[i], i, 1, 1, 0) {
@@ -114,6 +114,6 @@ fun BenchPurgeExpired10k(b: ^testing.Bench) {
 			panic ("BenchPurgeExpired10k: expected 10000 purged, got " + purged.ToString())
 		}
 		b.Keep(purged)
-	})
+	}
 	b.Keep(c.Len())
 }
