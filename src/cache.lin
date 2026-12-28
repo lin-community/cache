@@ -31,6 +31,7 @@ fun NowMs() -> I64 {
 	time.NowNanos() / 1_000_000
 }
 
+@NoGC
 fun IsTiny(opts: CacheOptions) -> Bool {
 	match opts.policy {
 		.TinyLfu => true
@@ -38,10 +39,12 @@ fun IsTiny(opts: CacheOptions) -> Bool {
 	}
 }
 
+@NoGC
 fun IsExpired(expiresAt: I64, nowMs: I64) -> Bool {
 	expiresAt != NO_EXPIRY && nowMs >= expiresAt
 }
 
+@NoGC
 fun ComputeExpiry(ttlMs: I64, nowMs: I64) -> I64 {
 	if ttlMs == 0 {
 		return NO_EXPIRY
@@ -52,6 +55,7 @@ fun ComputeExpiry(ttlMs: I64, nowMs: I64) -> I64 {
 	nowMs + ttlMs
 }
 
+@NoGC
 fun AutoSketchWidth(capacity: I64) -> I64 {
 	if capacity > 16384 {
 		return 65536
