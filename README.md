@@ -89,6 +89,7 @@ A `Cache[V]` handle uses fixed `String` keys (`Map[String, I32]`) and is shareab
 | `Set(key, val, ttlMs) -> Unit ! CacheError` | Insert/overwrite with unit weight using the monotonic clock. |
 | `SetAt(key, val, ttlMs, weight, nowMs) -> Unit ! CacheError` | Deterministic insert/overwrite with explicit weight. |
 | `Delete(key) -> Bool` | Remove key; returns `true` if it was present. |
+| `DeleteAt(key, nowMs) -> Bool` | Deterministic expiry-aware delete; returns `true` for a live entry, or removes an expired entry, increments `expirations`, and returns `false`. |
 | `PurgeExpiredAt(nowMs) -> I64` | Remove all entries expired at `nowMs`; returns count. |
 | `Clear()` | Drop all entries and reset the sketch; cumulative stats remain. |
 | `Len() -> I64` | Current live entry count. |

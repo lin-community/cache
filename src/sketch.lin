@@ -5,6 +5,7 @@ pub struct CountMinSketch {
 	bytes: List[U8]
 	width: I64
 	depth: I64
+	rowBytes: I64
 	adds: I64
 	sampleSize: I64
 }
@@ -42,6 +43,7 @@ def CountMinSketch {
 			bytes: buf
 			width: w
 			depth: d
+			rowBytes: perRow
 			adds: 0
 			sampleSize: sample
 		}
@@ -79,7 +81,7 @@ def CountMinSketch {
 
 	@NoGC
 	fun RowOffset(self, row: I64) -> I64 {
-		row * ((self.width + 1) / 2)
+		row * self.rowBytes
 	}
 
 	/// Returns the minimum 4-bit counter across all rows for `hash`.
@@ -99,6 +101,9 @@ def CountMinSketch {
 			}
 			if v < minV {
 				minV = v
+				if minV == 0 {
+					return 0
+				}
 			}
 			r += 1
 		}
@@ -142,9 +147,7 @@ def CountMinSketch {
 		let n = self.bytes.Len()
 		for i < n {
 			let b = self.bytes[i]
-			let lo = ((b & 0x0F) >> 1) & 0x0F
-			let hi = (b >> 4 >> 1) & 0x0F
-			self.bytes.Set(i, (lo | (hi << 4)) as U8)
+			self.bytes.Set(i, (b >> 1) & 0x77u8)
 			i += 1
 		}
 	}

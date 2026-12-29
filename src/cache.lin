@@ -132,7 +132,22 @@ fun GetAtLocked[V](st: ^CacheState[V], key: String, nowMs: I64) -> ?V {
 	}
 }
 
-fun SetAtLocked[V](st: ^CacheState[V], key: String, val: V, expiresAt: I64, weight: I64) {
+fun ExpireTailLocked[V](st: ^CacheState[V], nowMs: I64) -> Bool {
+	let tail = (*st).lru.Tail()
+	if tail == -1 {
+		return false
+	}
+	if !IsExpired((*st).lru.ExpiresAt(tail), nowMs) {
+		return false
+	}
+	let victimKey = (*st).lru.KeyAt(tail)
+	_ = (*st).index.Delete(victimKey)
+	(*st).lru.Remove(tail)
+	(*st).stats.expirations += 1
+	true
+}
+
+fun SetAtLocked[V](st: ^CacheState[V], key: String, val: V, expiresAt: I64, weight: I64, nowMs: I64) {
 	match (*st).index.Get(key) {
 		.Some(node) => {
 			let tiny = IsTiny((*st).opts)
@@ -159,20 +174,22 @@ fun SetAtLocked[V](st: ^CacheState[V], key: String, val: V, expiresAt: I64, weig
 			(*st).lru.SetExpires(node, expiresAt)
 		}
 		.None => {
-			let hash = key.Hash()
 			let tiny = IsTiny((*st).opts)
 			if tiny {
+				let hash = key.Hash()
 				(*st).sketch.Add(hash)
-			}
-			if tiny && NeedsRoomFor(st, weight) {
-				let tail = (*st).lru.Tail()
-				if tail != -1 {
-					let victimHash = (*st).lru.KeyAt(tail).Hash()
-					let candFreq = (*st).sketch.Estimate(hash)
-					let victimFreq = (*st).sketch.Estimate(victimHash)
-					if candFreq <= victimFreq {
-						(*st).stats.evictions += 1
-						return
+				for NeedsRoomFor(st, weight) && ExpireTailLocked(st, nowMs) {
+				}
+				if NeedsRoomFor(st, weight) {
+					let tail = (*st).lru.Tail()
+					if tail != -1 {
+						let victimHash = (*st).lru.KeyAt(tail).Hash()
+						let candFreq = (*st).sketch.Estimate(hash)
+						let victimFreq = (*st).sketch.Estimate(victimHash)
+						if candFreq <= victimFreq {
+							(*st).stats.evictions += 1
+							return
+						}
 					}
 				}
 			}
@@ -208,17 +225,22 @@ def[V] Cache[V] {
 	/// Validates `opts` and creates an empty concurrent cache.
 	pub fun New(opts: CacheOptions) -> Cache[V] ! CacheError {
 		try opts.Validate()
-		let width = if opts.sketchWidth == 0 {
-			AutoSketchWidth(opts.capacity)
+		let sketch = if IsTiny(opts) {
+			let width = if opts.sketchWidth == 0 {
+				AutoSketchWidth(opts.capacity)
+			} else {
+				opts.sketchWidth
+			}
+			CountMinSketch.New(width, DEFAULT_SKETCH_DEPTH)
 		} else {
-			opts.sketchWidth
+			CountMinSketch.New(1, 1)
 		}
 		let st = box CacheState[V]{
 			lock: CacheLock.New()
 			opts: opts
 			lru: Lru[V].New()
 			index: Map[String, I32].New()
-			sketch: CountMinSketch.New(width, DEFAULT_SKETCH_DEPTH)
+			sketch: sketch
 			stats: CacheStats.Zero()
 		}
 		.Ok(Cache[V]{ state: st })
@@ -233,9 +255,10 @@ def[V] Cache[V] {
 	pub fun GetAt(self, key: String, nowMs: I64) -> ?V {
 		let st = self.state
 		LockState(st)
-		let out = GetAtLocked(st, key, nowMs)
-		UnlockState(st)
-		out
+		defer {
+			UnlockState(st)
+		}
+		GetAtLocked(st, key, nowMs)
 	}
 
 	/// Inserts or overwrites `key` with unit weight using the monotonic clock.
@@ -260,61 +283,99 @@ def[V] Cache[V] {
 		}
 		let expiresAt = ComputeExpiry(ttlMs, nowMs)
 		LockState(st)
-		SetAtLocked(st, key, val, expiresAt, weight)
-		UnlockState(st)
+		defer {
+			UnlockState(st)
+		}
+		SetAtLocked(st, key, val, expiresAt, weight, nowMs)
 		.Ok(.())
 	}
 
-	/// Deletes `key`, returning `true` when a live entry was removed.
+	/// Deletes `key` unconditionally, returning `true` when an entry was removed.
 	pub fun Delete(self, key: String) -> Bool {
 		let st = self.state
 		LockState(st)
-		var removed = false
+		defer {
+			UnlockState(st)
+		}
 		match (*st).index.Get(key) {
 			.Some(node) => {
 				_ = (*st).index.Delete(key)
 				(*st).lru.Remove(node)
-				removed = true
+				true
 			}
-			.None => .()
+			.None => false
 		}
-		UnlockState(st)
-		removed
+	}
+
+	/// Deterministic expiry-aware delete at `nowMs`.
+	///
+	/// Removes `key` if present. Returns `true` when a live entry was removed;
+	/// if the entry was already expired at `nowMs`, removes it, increments
+	/// `expirations`, and returns `false`.
+	pub fun DeleteAt(self, key: String, nowMs: I64) -> Bool {
+		let st = self.state
+		LockState(st)
+		defer {
+			UnlockState(st)
+		}
+		match (*st).index.Get(key) {
+			.Some(node) => {
+				let expired = IsExpired((*st).lru.ExpiresAt(node), nowMs)
+				_ = (*st).index.Delete(key)
+				(*st).lru.Remove(node)
+				if expired {
+					(*st).stats.expirations += 1
+					false
+				} else {
+					true
+				}
+			}
+			.None => false
+		}
 	}
 
 	/// Removes all entries expired at `nowMs`, returning the number purged.
 	pub fun PurgeExpiredAt(self, nowMs: I64) -> I64 {
 		let st = self.state
 		LockState(st)
-		let removed = PurgeExpiredLocked(st, nowMs)
-		UnlockState(st)
-		removed
+		defer {
+			UnlockState(st)
+		}
+		PurgeExpiredLocked(st, nowMs)
 	}
 
 	/// Drops all entries and resets the TinyLFU sketch (cumulative stats remain).
 	pub fun Clear(self) {
 		let st = self.state
 		LockState(st)
+		defer {
+			UnlockState(st)
+		}
 		(*st).lru.Clear()
 		(*st).index = Map[String, I32].New()
-		(*st).sketch.Reset()
-		UnlockState(st)
+		if IsTiny((*st).opts) {
+			(*st).sketch.Reset()
+		}
 	}
 
 	/// Current number of live entries.
 	pub fun Len(self) -> I64 {
 		let st = self.state
 		LockState(st)
-		let n = (*st).lru.Len()
-		UnlockState(st)
-		n
+		defer {
+			UnlockState(st)
+		}
+		(*st).lru.Len()
 	}
 
 	/// Returns cumulative counters plus current `len` and `weight`.
 	pub fun Stats(self) -> CacheStats {
 		let st = self.state
 		LockState(st)
-		let s = CacheStats{
+		defer {
+			UnlockState(st)
+		}
+		CacheStats{
 			hits: (*st).stats.hits
 			misses: (*st).stats.misses
 			evictions: (*st).stats.evictions
@@ -322,7 +383,5 @@ def[V] Cache[V] {
 			len: (*st).lru.Len()
 			weight: (*st).lru.TotalWeight()
 		}
-		UnlockState(st)
-		s
 	}
 }

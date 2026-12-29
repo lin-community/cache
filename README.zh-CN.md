@@ -89,6 +89,7 @@ pub struct CacheOptions {
 | `Set(key, val, ttlMs) -> Unit ! CacheError` | 使用单调时钟与单位权重 `1` 写入/覆盖。 |
 | `SetAt(key, val, ttlMs, weight, nowMs) -> Unit ! CacheError` | 确定性带权重写入/覆盖。 |
 | `Delete(key) -> Bool` | 删除键；存在返回 `true`。 |
+| `DeleteAt(key, nowMs) -> Bool` | 确定性带过期感知的删除；存活条目返回 `true`，已过期条目会移除并计入 `expirations` 后返回 `false`。 |
 | `PurgeExpiredAt(nowMs) -> I64` | 清理 `nowMs` 时刻已过期条目，返回清理数量。 |
 | `Clear()` | 清空条目并重置 Sketch；累计统计保留。 |
 | `Len() -> I64` | 当前存活条目数。 |

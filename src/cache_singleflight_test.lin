@@ -165,3 +165,95 @@ fun TestSingleflightEmptyKeyAccepted(t: ^testing.Test) {
 	t.Equal(SfErrKind(errRes), "internal", "loader error kind propagates")
 	t.Equal(SfErrMessage(errRes), "bad", "loader error message propagates")
 }
+
+@Test
+fun TestSingleflightMultiKeyConcurrentAndSequentialWaves(t: ^testing.Test) {
+	let sf = Singleflight[I64].New()
+	let callsA = Mutex[I64].New(0)
+	let callsB = Mutex[I64].New(0)
+	let gateA = Channel[Bool].New(1)
+	let gateB = Channel[Bool].New(1)
+	let loaderA: () -> Result[I64, CacheError] = () => {
+		callsA.With { c =>
+			*c = *c + 1
+		}
+		_ = <-gateA
+		.Ok(101)
+	}
+	let loaderB: () -> Result[I64, CacheError] = () => {
+		callsB.With { c =>
+			*c = *c + 1
+		}
+		_ = <-gateB
+		.Ok(202)
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let sfRef = sf
+		if w % 2 == 0 {
+			let l = loaderA
+			tasks.Push(spawn {
+				match sfRef.Do("alpha", l) {
+					.Ok(v) => if v == 101 { 1 } else { 0 }
+					.Err(_) => 0
+				}
+			})
+		} else {
+			let l = loaderB
+			tasks.Push(spawn {
+				match sfRef.Do("beta", l) {
+					.Ok(v) => if v == 202 { 1 } else { 0 }
+					.Err(_) => 0
+				}
+			})
+		}
+		w += 1
+	}
+	SfWaitForWaiters(t, sf, "alpha", 3, "4 callers on alpha")
+	SfWaitForWaiters(t, sf, "beta", 3, "4 callers on beta")
+	t.Equal(sf.InFlightCount(), 2, "two distinct keys in flight simultaneously")
+	SfRelease(gateA)
+	SfRelease(gateB)
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 8, "all 8 callers across 2 keys got exact values")
+	t.Equal(callsA.Get(), 1, "alpha loader called once")
+	t.Equal(callsB.Get(), 1, "beta loader called once")
+	t.Equal(sf.InFlightCount(), 0, "all flights cleaned up after wave 1")
+
+	// Wave 2 on "alpha": post-completion coalescing runs a fresh loader once for 8 new callers.
+	let gateA2 = Channel[Bool].New(1)
+	let loaderA2: () -> Result[I64, CacheError] = () => {
+		callsA.With { c =>
+			*c = *c + 1
+		}
+		_ = <-gateA2
+		.Ok(303)
+	}
+	let wave2: List[Task[I64]] = []
+	var j: I64 = 0
+	for j < 8 {
+		let sfRef = sf
+		let l = loaderA2
+		wave2.Push(spawn {
+			match sfRef.Do("alpha", l) {
+				.Ok(v) => if v == 303 { 1 } else { 0 }
+				.Err(_) => 0
+			}
+		})
+		j += 1
+	}
+	SfWaitForWaiters(t, sf, "alpha", 7, "wave 2 8 callers on alpha")
+	SfRelease(gateA2)
+	var passed2: I64 = 0
+	for task in wave2 {
+		passed2 += task.Join()
+	}
+	t.Equal(passed2, 8, "all 8 wave-2 callers got fresh value 303")
+	t.Equal(callsA.Get(), 2, "alpha loader ran once more for wave 2")
+	t.Equal(sf.InFlightCount(), 0, "no leaked flights after wave 2")
+	t.Equal(sf.WaiterCount("alpha"), 0, "no leaked waiters after wave 2")
+}

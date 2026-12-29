@@ -66,23 +66,37 @@ def[V] Singleflight[V] {
 				let flight = Flight[V]{ waiters: List[Sender[Result[V, CacheError]]].New() }
 				(*st).flights.Set(key, flight)
 				UnlockSf(st)
+				var completed = false
+				defer {
+					if !completed {
+						LockSf(st)
+						let maybe = (*st).flights.Get(key)
+						_ = (*st).flights.Delete(key)
+						UnlockSf(st)
+						match maybe {
+							.Some(f) => {
+								let abortErr: Result[V, CacheError] = .Err(CacheError.New(.Internal, "singleflight loader aborted"))
+								for tx in f.waiters {
+									_ = tx.TrySend(abortErr)
+								}
+							}
+							.None => .()
+						}
+					}
+				}
 				let res = loader()
 				LockSf(st)
-				var waiters = List[Sender[Result[V, CacheError]]].New()
-				match (*st).flights.Get(key) {
+				let maybe = (*st).flights.Get(key)
+				_ = (*st).flights.Delete(key)
+				completed = true
+				UnlockSf(st)
+				match maybe {
 					.Some(f) => {
-						waiters = f.waiters
+						for tx in f.waiters {
+							_ = tx.TrySend(res)
+						}
 					}
 					.None => .()
-				}
-				_ = (*st).flights.Delete(key)
-				UnlockSf(st)
-				for tx in waiters {
-					match tx.TrySend(res) {
-						.Ok => .()
-						.Full => .()
-						.Closed => .()
-					}
 				}
 				return res
 			}

@@ -22,9 +22,10 @@ def[V] Singleflight[V] {
 	pub fun Do(self, key: String, loader: () -> V ! CacheError) -> V ! CacheError {
 		let st = self.state
 		(*st).inFlight.Set(key, true)
-		let res = loader()
-		_ = (*st).inFlight.Delete(key)
-		res
+		defer {
+			_ = (*st).inFlight.Delete(key)
+		}
+		loader()
 	}
 
 	/// Number of keys currently in flight.

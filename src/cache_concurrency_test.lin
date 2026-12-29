@@ -76,3 +76,84 @@ fun TestConcurrent6WorkersMixedReadWrite(t: ^testing.Test) {
 	t.Assert(s.weight <= 128, "weight invariant under concurrency")
 	t.Assert(s.hits + s.misses > 0, "concurrent stats updated")
 }
+
+fun CacheEvictStressWorker(c: Cache[I64], worker: I64, iters: I64, cap: I64, maxW: I64) -> I64 {
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		let nowMs = 1000 + i / 4
+		let key = "k:" + ((worker * 17 + i) % 64).ToString()
+		let weight = i % 4 + 1
+		let ttl = if i % 3 == 0 { 10 } else { 0 }
+		let val = worker * 100_000 + i
+		let op = (i + worker) % 7
+		if op == 0 || op == 1 || op == 2 {
+			match c.SetAt(key, val, ttl, weight, nowMs) {
+				.Ok(_) => .()
+				.Err(_) => {
+					ok = false
+				}
+			}
+		} else if op == 3 || op == 4 {
+			_ = c.GetAt(key, nowMs)
+		} else if op == 5 {
+			if i % 2 == 0 {
+				_ = c.Delete(key)
+			} else {
+				_ = c.DeleteAt(key, nowMs)
+			}
+		} else {
+			if i % 14 == 6 {
+				_ = c.PurgeExpiredAt(nowMs)
+			} else {
+				let n = c.Len()
+				let s = c.Stats()
+				if n < 0 || n > cap || s.len < 0 || s.len > cap || s.weight < 0 || s.weight > maxW {
+					ok = false
+				}
+				if s.hits < 0 || s.misses < 0 || s.evictions < 0 || s.expirations < 0 {
+					ok = false
+				}
+			}
+		}
+		i += 1
+	}
+	if ok { 1 } else { 0 }
+}
+
+@Test
+fun TestConcurrent8WorkersReadWriteDeleteEvictRace(t: ^testing.Test) {
+	// Exercise 8-way concurrent Read/Write/Delete/Evict/TTL under both LRU and W-TinyLFU.
+	let policies: List[EvictionPolicy] = [.Lru, .TinyLfu]
+	for policy in policies {
+		let cap: I64 = 16
+		let maxW: I64 = 48
+		let c = match Cache[I64].New(CacheOptions{ capacity: cap; maxWeight: maxW; policy: policy }) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("new failed (" + policy.ToString() + "): " + e.ToString())
+				return
+			}
+		}
+		let tasks: List[Task[I64]] = []
+		var w: I64 = 0
+		for w < 8 {
+			let shared = c
+			let worker = w
+			tasks.Push(spawn CacheEvictStressWorker(shared, worker, 400, cap, maxW))
+			w += 1
+		}
+		var passed: I64 = 0
+		for task in tasks {
+			passed += task.Join()
+		}
+		t.Equal(passed, 8, "all 8 workers passed invariants for " + policy.ToString())
+		let finalLen = c.Len()
+		let s = c.Stats()
+		t.Assert(finalLen >= 0 && finalLen <= cap, "final Len <= cap for " + policy.ToString())
+		t.Equal(s.len, finalLen, "stats.len matches Len for " + policy.ToString())
+		t.Assert(s.weight >= 0 && s.weight <= maxW, "final weight <= maxWeight for " + policy.ToString())
+		t.Assert(s.evictions > 0, "evictions exercised under 8-way contention for " + policy.ToString())
+		t.Assert(s.hits + s.misses > 0, "reads exercised under 8-way contention for " + policy.ToString())
+	}
+}

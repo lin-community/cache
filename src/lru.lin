@@ -154,6 +154,10 @@ def[V] Lru[V] {
 		}
 		self.Unlink(idx)
 		self.totalWeight -= self.weights[idx as I64]
+		self.keys.Set(idx as I64, "")
+		self.weights.Set(idx as I64, 0)
+		self.prev.Set(idx as I64, -1)
+		self.next.Set(idx as I64, -1)
 		self.free.Push(idx)
 		self.len -= 1
 	}
