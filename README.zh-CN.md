@@ -1,5 +1,7 @@
 # cache
 
+[English](README.md) | 简体中文
+
 纯 Lin、零依赖的并发内存缓存：支持 LRU / W-TinyLFU 准入、确定性 TTL、容量硬上限、统计信息与 Singleflight 请求合并。
 
 - **零依赖**、**纯 Lin**（非测试源码零 `std.ffi` / `@Extern` / `@Link`）、**0 `unsafe`**。

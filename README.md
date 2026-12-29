@@ -1,5 +1,7 @@
 # cache
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency concurrent in-memory cache with LRU / W-TinyLFU admission, deterministic TTL, hard capacity limits, statistics, and Singleflight request coalescing.
 
 - **Zero dependencies**, **pure Lin** (no `std.ffi` / `@Extern` / `@Link` in non-test source), **0 `unsafe`**.
