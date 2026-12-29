@@ -157,3 +157,40 @@ fun TestConcurrent8WorkersReadWriteDeleteEvictRace(t: ^testing.Test) {
 		t.Assert(s.hits + s.misses > 0, "reads exercised under 8-way contention for " + policy.ToString())
 	}
 }
+
+@Test
+fun TestShardedCacheConcurrent8WorkersRace(t: ^testing.Test) {
+	let sc = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions.Lru(512), 16))
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let shared = sc
+		let wid = w
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 500 {
+				let k = "sw:" + ((wid * 31 + i) % 256).ToString()
+				let ttl = if i % 25 == 0 { 1000 } else { 0 }
+				if shared.Set(k, wid * 1000 + i, ttl).IsErr() {
+					ok = false
+				}
+				_ = shared.Get(k)
+				if i % 17 == 0 {
+					_ = shared.Delete(k)
+				}
+				i += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 8, "all 8 ShardedCache workers passed cleanly under --race")
+	t.Assert(sc.Len() <= 512, "ShardedCache Len invariant under concurrency")
+	let st = sc.Stats()
+	t.Assert(st.hits + st.misses >= 4000)
+}

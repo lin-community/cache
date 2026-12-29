@@ -1,22 +1,16 @@
-//! Multi-threaded cache lock backed by a 1-slot `Channel[Bool]` semaphore.
+//! Multi-threaded cache lock backed by native `Mutex[Bool]` (zero global channel-scheduler contention).
 @file:When(BuildTarget.HAS_THREADS)
 
 struct CacheLock {
-	sem: Channel[Bool]
+	mu: Mutex[Bool]
 }
 
 def CacheLock {
 	fun New() -> CacheLock {
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
-		CacheLock{ sem: sem }
+		CacheLock{ mu: Mutex[Bool].New(false) }
 	}
 
-	fun Lock(self) {
-		_ = <-self.sem
-	}
-
-	fun Unlock(self) {
-		_ = self.sem.TrySend(true)
+	fun With[R](self, f: (^Bool) -> R) -> R {
+		self.mu.With(f)
 	}
 }

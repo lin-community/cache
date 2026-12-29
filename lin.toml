@@ -1,6 +1,6 @@
 [package]
 name = "cache"
-version = "0.2.2"
+version = "0.2.3"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin, zero-dependency concurrent cache with LRU and W-TinyLFU admission, deterministic TTL, hard capacity limits, and Singleflight request coalescing."

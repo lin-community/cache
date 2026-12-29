@@ -1,0 +1,211 @@
+//! Lock-striped concurrent cache (`ShardedCache[V]`) partitioning keys across
+//! independent `Cache[V]` shards to eliminate single-lock contention on multi-core workloads.
+
+/// Default number of lock stripes used by `ShardedCache.New`.
+pub const DEFAULT_SHARD_COUNT: I64 = 32
+
+/// Maximum permitted number of lock stripes in `ShardedCache.WithShards`.
+pub const MAX_SHARD_COUNT: I64 = 256
+
+/// Thread-safe lock-striped cache handle. Cloning the handle shares the same shards.
+pub struct ShardedCache[V] {
+	shards: List[Cache[V]] = []
+	shardCount: I64 = 0
+	mask: U64 = 0u64
+	isPow2: Bool = false
+}
+
+@NoGC
+fun MixShardHash(h0: U64) -> U64 {
+	var h = h0
+	h ^= h >> 33u64
+	h = h * 0xff51afd7ed558ccdu64
+	h ^= h >> 33u64
+	h = h * 0xc4ceb9fe1a85ec53u64
+	h ^= h >> 33u64
+	h
+}
+
+@NoGC
+fun IsPowerOfTwo(n: I64) -> Bool {
+	n > 0 && (n & n - 1) == 0
+}
+
+def[V] ShardedCache[V] {
+	/// Creates a lock-striped concurrent cache with `DEFAULT_SHARD_COUNT` (32) stripes
+	/// (clamped to `opts.capacity` or `opts.maxWeight` when smaller).
+	pub fun New(opts: CacheOptions) -> ShardedCache[V] ! CacheError {
+		try opts.Validate()
+		var n = DEFAULT_SHARD_COUNT
+		if opts.capacity < n {
+			n = opts.capacity
+		}
+		if opts.maxWeight > 0 && opts.maxWeight < n {
+			n = opts.maxWeight
+		}
+		if n < 1 {
+			n = 1
+		}
+		ShardedCache[V].WithShards(opts, n)
+	}
+
+	/// Creates a lock-striped concurrent cache with `shardCount` stripes (`1..=256`).
+	///
+	/// Total capacity and optional `maxWeight` are distributed evenly across shards
+	/// (when `opts.capacity < shardCount` or `0 < opts.maxWeight < shardCount`, the
+	/// effective stripe count is clamped so total capacity never exceeds `opts`).
+	pub fun WithShards(opts: CacheOptions, shardCount: I64) -> ShardedCache[V] ! CacheError {
+		try opts.Validate()
+		if shardCount <= 0 || shardCount > MAX_SHARD_COUNT {
+			return .Err(CacheError.New(.InvalidConfig, "shardCount must be in [1, " + MAX_SHARD_COUNT.ToString() + "]"))
+		}
+		var n = shardCount
+		if opts.capacity < n {
+			n = opts.capacity
+		}
+		if opts.maxWeight > 0 && opts.maxWeight < n {
+			n = opts.maxWeight
+		}
+		if n < 1 {
+			n = 1
+		}
+		let baseCap = opts.capacity / n
+		let remCap = opts.capacity % n
+		let baseW = if opts.maxWeight > 0 {
+			opts.maxWeight / n
+		} else {
+			0
+		}
+		let remW = if opts.maxWeight > 0 {
+			opts.maxWeight % n
+		} else {
+			0
+		}
+		let perSketch = if opts.sketchWidth > 0 {
+			let sw = opts.sketchWidth / n
+			if sw < 64 { 64 } else { sw }
+		} else {
+			0
+		}
+		let shards = List[Cache[V]].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let sCap = baseCap + (if i < remCap { 1 } else { 0 })
+			let sW = if opts.maxWeight > 0 {
+				baseW + (if i < remW { 1 } else { 0 })
+			} else {
+				0
+			}
+			let sOpts = CacheOptions{
+				capacity: sCap
+				maxWeight: sW
+				policy: opts.policy
+				sketchWidth: perSketch
+			}
+			let shard = try Cache[V].New(sOpts)
+			shards.Push(shard)
+			i += 1
+		}
+		let pow2 = IsPowerOfTwo(n)
+		let mask = if pow2 { (n - 1) as U64 } else { 0u64 }
+		.Ok(ShardedCache[V]{
+			shards: shards
+			shardCount: n
+			mask: mask
+			isPow2: pow2
+		})
+	}
+
+	/// Returns the active number of lock stripes.
+	pub fun ShardCount(self) -> I64 {
+		self.shardCount
+	}
+
+	fun ShardFor(self, key: String) -> Cache[V] {
+		let h = MixShardHash(key.Hash() as U64)
+		let idx = if self.isPow2 {
+			(h & self.mask) as I64
+		} else {
+			(h % self.shardCount as U64) as I64
+		}
+		self.shards[idx]
+	}
+
+	/// Looks up `key` using the monotonic clock (skips `NowMs()` when shard has no TTL entries).
+	pub fun Get(self, key: String) -> ?V {
+		self.ShardFor(key).Get(key)
+	}
+
+	/// Deterministic lookup at `nowMs`.
+	pub fun GetAt(self, key: String, nowMs: I64) -> ?V {
+		self.ShardFor(key).GetAt(key, nowMs)
+	}
+
+	/// Inserts or overwrites `key` with unit weight using the monotonic clock.
+	pub fun Set(self, key: String, val: V, ttlMs: I64) -> Unit ! CacheError {
+		self.ShardFor(key).Set(key, val, ttlMs)
+	}
+
+	/// Deterministic insert/overwrite at `nowMs` with explicit `ttlMs` and `weight`.
+	pub fun SetAt(self, key: String, val: V, ttlMs: I64, weight: I64, nowMs: I64) -> Unit ! CacheError {
+		self.ShardFor(key).SetAt(key, val, ttlMs, weight, nowMs)
+	}
+
+	/// Deletes `key` unconditionally, returning `true` when an entry was removed.
+	pub fun Delete(self, key: String) -> Bool {
+		self.ShardFor(key).Delete(key)
+	}
+
+	/// Deterministic expiry-aware delete at `nowMs`.
+	pub fun DeleteAt(self, key: String, nowMs: I64) -> Bool {
+		self.ShardFor(key).DeleteAt(key, nowMs)
+	}
+
+	/// Purges expired entries across all shards at `nowMs`, returning total removed.
+	pub fun PurgeExpiredAt(self, nowMs: I64) -> I64 {
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < self.shardCount {
+			total += self.shards[i].PurgeExpiredAt(nowMs)
+			i += 1
+		}
+		total
+	}
+
+	/// Drops all entries across every shard (cumulative stats remain).
+	pub fun Clear(self) {
+		var i: I64 = 0
+		for i < self.shardCount {
+			self.shards[i].Clear()
+			i += 1
+		}
+	}
+
+	/// Returns total number of live entries summed across all shards.
+	pub fun Len(self) -> I64 {
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < self.shardCount {
+			total += self.shards[i].Len()
+			i += 1
+		}
+		total
+	}
+
+	/// Returns cumulative counters and live occupancy summed across all shards.
+	pub fun Stats(self) -> CacheStats {
+		var out = CacheStats.Zero()
+		var i: I64 = 0
+		for i < self.shardCount {
+			let s = self.shards[i].Stats()
+			out.hits += s.hits
+			out.misses += s.misses
+			out.evictions += s.evictions
+			out.expirations += s.expirations
+			out.len += s.len
+			out.weight += s.weight
+			i += 1
+		}
+		out
+	}
+}

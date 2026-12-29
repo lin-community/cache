@@ -1,0 +1,84 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestHasExpiringAtomicFastPathTransitions(t: ^testing.Test) {
+	let c = t.AssertOk(Cache[I64].New(CacheOptions.Lru(64)))
+	// Immortal entries keep hasExpiring == false.
+	t.AssertOk(c.Set("a", 1, 0))
+	t.AssertOk(c.Set("b", 2, 0))
+	t.Assert(!(*c.state).hasExpiring.Load(), "immortal entries must keep hasExpiring false")
+	t.Equal(c.Get("a") ?? -1, 1)
+
+	// Inserting a TTL entry flips hasExpiring to true.
+	t.AssertOk(c.SetAt("ttl1", 10, 50, 1, 1000))
+	t.Assert((*c.state).hasExpiring.Load(), "TTL entry must set hasExpiring true")
+	t.Equal(c.GetAt("ttl1", 1020) ?? -1, 10)
+	t.Assert(c.GetAt("ttl1", 1050) == .None, "TTL entry must expire at deadline")
+	// Once expired and removed, hasExpiring returns to false.
+	t.Assert(!(*c.state).hasExpiring.Load(), "hasExpiring must reset to false after last TTL entry expires")
+
+	// Overwriting a TTL entry with ttlMs=0 resets hasExpiring to false.
+	t.AssertOk(c.SetAt("ttl2", 20, 100, 1, 2000))
+	t.Assert((*c.state).hasExpiring.Load())
+	t.AssertOk(c.Set("ttl2", 21, 0))
+	t.Assert(!(*c.state).hasExpiring.Load(), "overwriting TTL entry with immortal resets hasExpiring")
+	t.Equal(c.Get("ttl2") ?? -1, 21)
+
+	// Clear resets hasExpiring to false.
+	t.AssertOk(c.SetAt("ttl3", 30, 100, 1, 3000))
+	t.Assert((*c.state).hasExpiring.Load())
+	c.Clear()
+	t.Assert(!(*c.state).hasExpiring.Load())
+}
+
+@Test
+fun TestShardedCacheFunctionalAndBounds(t: ^testing.Test) {
+	// Invalid shardCount rejected.
+	t.Assert(ShardedCache[I64].WithShards(CacheOptions.Lru(64), 0).IsErr())
+	t.Assert(ShardedCache[I64].WithShards(CacheOptions.Lru(64), MAX_SHARD_COUNT + 1).IsErr())
+
+	// Default 32 shards with capacity=1024.
+	let sc = t.AssertOk(ShardedCache[I64].New(CacheOptions.Lru(1024)))
+	t.Equal(sc.ShardCount(), DEFAULT_SHARD_COUNT)
+
+	var i: I64 = 0
+	for i < 200 {
+		t.AssertOk(sc.Set("k" + i.ToString(), i * 3, 0))
+		i += 1
+	}
+	t.Equal(sc.Len(), 200)
+	i = 0
+	for i < 200 {
+		t.Equal(sc.Get("k" + i.ToString()) ?? -1, i * 3)
+		i += 1
+	}
+
+	// Deterministic TTL & DeleteAt & PurgeExpiredAt across shards.
+	t.AssertOk(sc.SetAt("exp-a", 77, 100, 1, 500))
+	t.AssertOk(sc.SetAt("exp-b", 88, 100, 1, 500))
+	t.Equal(sc.GetAt("exp-a", 550) ?? -1, 77)
+	t.Assert(!sc.DeleteAt("exp-a", 600), "expired key DeleteAt returns false")
+	t.Equal(sc.PurgeExpiredAt(600), 1)
+	t.Assert(sc.Delete("k0"))
+	t.Assert(!sc.Delete("k0"))
+
+	let st = sc.Stats()
+	t.Assert(st.hits >= 201)
+	t.Equal(st.expirations, 2)
+	t.Equal(st.len, sc.Len())
+
+	sc.Clear()
+	t.Equal(sc.Len(), 0)
+
+	// Non-power-of-two shard count + TinyLFU + small capacity clamping.
+	let small = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions.TinyLfu(10), 16))
+	t.Equal(small.ShardCount(), 10)
+	var j: I64 = 0
+	for j < 30 {
+		t.AssertOk(small.Set("s" + j.ToString(), j, 0))
+		j += 1
+	}
+	t.Assert(small.Len() <= 10, "ShardedCache total Len must respect opts.capacity")
+}
