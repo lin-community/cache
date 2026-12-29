@@ -1,6 +1,7 @@
 //! Singleflight request coalescing: concurrent calls for the same in-flight key
 //! share one loader invocation; failures are broadcast to current waiters and
 //! never cached so the next call retries.
+@file:When(BuildTarget.HAS_THREADS)
 
 struct Flight[V] {
 	waiters: List[Sender[Result[V, CacheError]]]

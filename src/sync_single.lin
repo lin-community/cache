@@ -1,0 +1,16 @@
+//! Single-threaded no-op cache lock for targets without `BuildTarget.HAS_THREADS` (e.g. `wasm32-wasi`).
+@file:When(!BuildTarget.HAS_THREADS)
+
+struct CacheLock {
+	_pad: Bool
+}
+
+def CacheLock {
+	fun New() -> CacheLock {
+		CacheLock{ _pad: false }
+	}
+
+	fun Lock(self) {}
+
+	fun Unlock(self) {}
+}

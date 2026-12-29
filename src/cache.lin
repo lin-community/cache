@@ -14,7 +14,7 @@ import std.time
 const NO_EXPIRY: I64 = 9223372036854775807
 
 struct CacheState[V] {
-	lock: Channel[Bool]
+	lock: CacheLock
 	opts: CacheOptions
 	lru: Lru[V]
 	index: Map[String, I32]
@@ -68,13 +68,11 @@ fun AutoSketchWidth(capacity: I64) -> I64 {
 }
 
 fun LockState[V](st: ^CacheState[V]) {
-	let sem = (*st).lock
-	_ = <-sem
+	(*st).lock.Lock()
 }
 
 fun UnlockState[V](st: ^CacheState[V]) {
-	let sem = (*st).lock
-	_ = sem.TrySend(true)
+	(*st).lock.Unlock()
 }
 
 fun WeightWouldExceed[V](st: ^CacheState[V], weight: I64) -> Bool {
@@ -210,15 +208,13 @@ def[V] Cache[V] {
 	/// Validates `opts` and creates an empty concurrent cache.
 	pub fun New(opts: CacheOptions) -> Cache[V] ! CacheError {
 		try opts.Validate()
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
 		let width = if opts.sketchWidth == 0 {
 			AutoSketchWidth(opts.capacity)
 		} else {
 			opts.sketchWidth
 		}
 		let st = box CacheState[V]{
-			lock: sem
+			lock: CacheLock.New()
 			opts: opts
 			lru: Lru[V].New()
 			index: Map[String, I32].New()

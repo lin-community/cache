@@ -1,0 +1,39 @@
+//! Single-threaded Singleflight fallback for targets without `BuildTarget.HAS_THREADS` (e.g. `wasm32-wasi`).
+@file:When(!BuildTarget.HAS_THREADS)
+
+struct SingleflightState[V] {
+	inFlight: Map[String, Bool]
+	_marker: ?V
+}
+
+/// Request coalescing group (direct execution on single-threaded targets).
+pub struct Singleflight[V] {
+	state: ^SingleflightState[V]
+}
+
+def[V] Singleflight[V] {
+	/// Creates an empty Singleflight group.
+	pub fun New() -> Singleflight[V] {
+		let st = box SingleflightState[V]{ inFlight: Map[String, Bool].New(); _marker: .None }
+		Singleflight[V]{ state: st }
+	}
+
+	/// Executes `loader` for `key` while tracking in-flight state.
+	pub fun Do(self, key: String, loader: () -> V ! CacheError) -> V ! CacheError {
+		let st = self.state
+		(*st).inFlight.Set(key, true)
+		let res = loader()
+		_ = (*st).inFlight.Delete(key)
+		res
+	}
+
+	/// Number of keys currently in flight.
+	pub fun InFlightCount(self) -> I64 {
+		(*self.state).inFlight.Len()
+	}
+
+	/// Number of registered waiters for `key` (always 0 on single-threaded targets).
+	pub fun WaiterCount(self, _key: String) -> I64 {
+		0
+	}
+}

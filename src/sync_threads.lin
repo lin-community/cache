@@ -1,0 +1,22 @@
+//! Multi-threaded cache lock backed by a 1-slot `Channel[Bool]` semaphore.
+@file:When(BuildTarget.HAS_THREADS)
+
+struct CacheLock {
+	sem: Channel[Bool]
+}
+
+def CacheLock {
+	fun New() -> CacheLock {
+		let sem = Channel[Bool].New(1)
+		_ = sem.TrySend(true)
+		CacheLock{ sem: sem }
+	}
+
+	fun Lock(self) {
+		_ = <-self.sem
+	}
+
+	fun Unlock(self) {
+		_ = self.sem.TrySend(true)
+	}
+}
