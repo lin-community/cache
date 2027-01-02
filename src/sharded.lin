@@ -15,6 +15,7 @@ pub struct ShardedCache[V] {
 	isPow2: Bool = false
 }
 
+@Inline
 @NoGC
 fun MixShardHash(h0: U64) -> U64 {
 	var h = h0
@@ -121,6 +122,7 @@ def[V] ShardedCache[V] {
 		self.shardCount
 	}
 
+	@Inline
 	fun ShardFor(self, key: String) -> Cache[V] {
 		let h = MixShardHash(key.Hash() as U64)
 		let idx = if self.isPow2 {

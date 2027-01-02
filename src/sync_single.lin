@@ -2,15 +2,17 @@
 @file:When(!BuildTarget.HAS_THREADS)
 
 struct CacheLock {
-	dummy: ^Bool
+	_pad: U8
 }
 
 def CacheLock {
 	fun New() -> CacheLock {
-		CacheLock{ dummy: box false }
+		CacheLock{ _pad: 0u8 }
 	}
 
-	fun With[R](self, f: (^Bool) -> R) -> R {
-		f(self.dummy)
-	}
+	@Inline
+	fun Lock(self) {}
+
+	@Inline
+	fun Unlock(self) {}
 }

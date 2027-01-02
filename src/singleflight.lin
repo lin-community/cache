@@ -8,8 +8,8 @@ struct Flight[V] {
 }
 
 struct SingleflightState[V] {
-	lock: Channel[Bool]
-	flights: Map[String, Flight[V]]
+	lock: CacheLock
+	flights: Map[String, ^Flight[V]]
 }
 
 /// Coalesces concurrent loader calls per fixed `String` key.
@@ -17,22 +17,20 @@ pub struct Singleflight[V] {
 	state: ^SingleflightState[V]
 }
 
+@Inline
 fun LockSf[V](st: ^SingleflightState[V]) {
-	let sem = (*st).lock
-	_ = <-sem
+	(*st).lock.Lock()
 }
 
+@Inline
 fun UnlockSf[V](st: ^SingleflightState[V]) {
-	let sem = (*st).lock
-	_ = sem.TrySend(true)
+	(*st).lock.Unlock()
 }
 
 def[V] Singleflight[V] {
 	/// Creates an empty Singleflight group.
 	pub fun New() -> Singleflight[V] {
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
-		let st = box SingleflightState[V]{ lock: sem; flights: Map[String, Flight[V]].New() }
+		let st = box SingleflightState[V]{ lock: CacheLock.New(); flights: Map[String, ^Flight[V]].New() }
 		Singleflight[V]{ state: st }
 	}
 
@@ -53,9 +51,7 @@ def[V] Singleflight[V] {
 				let pair = ch.Split()
 				let tx = pair.0
 				let rx = pair.1
-				var f = flight
-				f.waiters.Push(tx)
-				(*st).flights.Set(key, f)
+				(*flight).waiters.Push(tx)
 				UnlockSf(st)
 				match <-rx {
 					.Some(res) => return res
@@ -63,7 +59,7 @@ def[V] Singleflight[V] {
 				}
 			}
 			.None => {
-				let flight = Flight[V]{ waiters: List[Sender[Result[V, CacheError]]].New() }
+				let flight = box Flight[V]{ waiters: List[Sender[Result[V, CacheError]]].New() }
 				(*st).flights.Set(key, flight)
 				UnlockSf(st)
 				var completed = false
@@ -76,7 +72,7 @@ def[V] Singleflight[V] {
 						match maybe {
 							.Some(f) => {
 								let abortErr: Result[V, CacheError] = .Err(CacheError.New(.Internal, "singleflight loader aborted"))
-								for tx in f.waiters {
+								for tx in (*f).waiters {
 									_ = tx.TrySend(abortErr)
 								}
 							}
@@ -92,7 +88,7 @@ def[V] Singleflight[V] {
 				UnlockSf(st)
 				match maybe {
 					.Some(f) => {
-						for tx in f.waiters {
+						for tx in (*f).waiters {
 							_ = tx.TrySend(res)
 						}
 					}
@@ -119,7 +115,7 @@ def[V] Singleflight[V] {
 		var n: I64 = 0
 		match (*st).flights.Get(key) {
 			.Some(f) => {
-				n = f.waiters.Len()
+				n = (*f).waiters.Len()
 			}
 			.None => .()
 		}

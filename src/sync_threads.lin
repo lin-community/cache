@@ -1,16 +1,43 @@
-//! Multi-threaded cache lock backed by native `Mutex[Bool]` (zero global channel-scheduler contention).
+//! Multi-threaded adaptive spin+yield cache lock backed by `core.atomic.Bool` (zero closure allocation).
 @file:When(BuildTarget.HAS_THREADS)
 
+import core.arch
+import core.atomic
+import std.runtime
+
 struct CacheLock {
-	mu: Mutex[Bool]
+	locked: ^atomic.Bool
+}
+
+@Cold
+fun LockCacheContended(flag: ^atomic.Bool) {
+	var spins: I64 = 0
+	for !flag.CompareExchange(false, true) {
+		if spins < 32 {
+			arch.SpinHint()
+			spins += 1
+		} else {
+			runtime.Yield()
+			spins = 0
+		}
+	}
 }
 
 def CacheLock {
 	fun New() -> CacheLock {
-		CacheLock{ mu: Mutex[Bool].New(false) }
+		CacheLock{ locked: box atomic.Bool.New(false) }
 	}
 
-	fun With[R](self, f: (^Bool) -> R) -> R {
-		self.mu.With(f)
+	@Inline
+	fun Lock(self) {
+		let flag = self.locked
+		if !flag.CompareExchange(false, true) {
+			LockCacheContended(flag)
+		}
+	}
+
+	@Inline
+	fun Unlock(self) {
+		self.locked.Store(false)
 	}
 }

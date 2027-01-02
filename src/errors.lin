@@ -51,6 +51,7 @@ pub struct CacheError {
 
 def CacheError {
 	/// Creates an error with an explicit kind and human-readable message.
+	@Cold
 	pub fun New(kind: CacheErrorKind, message: String) -> CacheError {
 		CacheError{ kind: kind; message: message }
 	}

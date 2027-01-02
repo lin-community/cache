@@ -4,8 +4,8 @@
 //! optional W-TinyLFU admission (4-bit Count-Min Sketch), deterministic TTL
 //! (`GetAt` / `SetAt`), hard entry/weight limits, and cumulative statistics.
 //!
-//! All mutable state lives behind a boxed state guarded by a `Channel[Bool]`
-//! semaphore (no atomic spinlocks). Default `Get` / `Set` use the monotonic
+//! All mutable state lives behind a boxed state guarded by `CacheLock` (zero
+//! closure allocation on hot paths). Default `Get` / `Set` use the monotonic
 //! clock (`time.NowNanos() / 1_000_000`).
 
 import core.atomic
@@ -34,6 +34,7 @@ fun NowMs() -> I64 {
 	time.NowNanos() / 1_000_000
 }
 
+@Inline
 @NoGC
 fun IsTiny(opts: CacheOptions) -> Bool {
 	match opts.policy {
@@ -42,11 +43,13 @@ fun IsTiny(opts: CacheOptions) -> Bool {
 	}
 }
 
+@Inline
 @NoGC
 fun IsExpired(expiresAt: I64, nowMs: I64) -> Bool {
 	expiresAt != NO_EXPIRY && nowMs >= expiresAt
 }
 
+@Inline
 @NoGC
 fun ComputeExpiry(ttlMs: I64, nowMs: I64) -> I64 {
 	if ttlMs == 0 {
@@ -70,10 +73,7 @@ fun AutoSketchWidth(capacity: I64) -> I64 {
 	w
 }
 
-fun WithStateLocked[V, R](st: ^CacheState[V], f: (^Bool) -> R) -> R {
-	(*st).lock.With(f)
-}
-
+@Inline
 fun WeightWouldExceed[V](st: ^CacheState[V], weight: I64) -> Bool {
 	let maxW = (*st).opts.maxWeight
 	if maxW <= 0 {
@@ -86,6 +86,7 @@ fun WeightWouldExceed[V](st: ^CacheState[V], weight: I64) -> Bool {
 	weight > maxW - total
 }
 
+@Inline
 fun NeedsRoomFor[V](st: ^CacheState[V], weight: I64) -> Bool {
 	if (*st).lru.Len() >= (*st).opts.capacity {
 		return true
@@ -93,6 +94,7 @@ fun NeedsRoomFor[V](st: ^CacheState[V], weight: I64) -> Bool {
 	WeightWouldExceed(st, weight)
 }
 
+@Inline
 fun UpdateExpiringFlagLocked[V](st: ^CacheState[V]) {
 	let has = (*st).expiringCount > 0
 	if (*st).hasExpiring.Load() != has {
@@ -110,6 +112,17 @@ fun DecrementExpiringIfSetLocked[V](st: ^CacheState[V], expiresAt: I64) {
 	}
 }
 
+@Cold
+fun ExpireNodeOnGetLocked[V](st: ^CacheState[V], node: I32, nodeExp: I64) {
+	let k = (*st).lru.KeyAt(node)
+	_ = (*st).index.Delete(k)
+	(*st).lru.Remove(node)
+	DecrementExpiringIfSetLocked(st, nodeExp)
+	(*st).stats.expirations += 1
+	(*st).stats.misses += 1
+}
+
+@Cold
 fun EvictTailLocked[V](st: ^CacheState[V]) -> Bool {
 	let tail = (*st).lru.Tail()
 	if tail == -1 {
@@ -133,12 +146,7 @@ fun GetAtLocked[V](st: ^CacheState[V], key: String, nowMs: I64) -> ?V {
 		.Some(node) => {
 			let nodeExp = (*st).lru.ExpiresAt(node)
 			if IsExpired(nodeExp, nowMs) {
-				let k = (*st).lru.KeyAt(node)
-				_ = (*st).index.Delete(k)
-				(*st).lru.Remove(node)
-				DecrementExpiringIfSetLocked(st, nodeExp)
-				(*st).stats.expirations += 1
-				(*st).stats.misses += 1
+				ExpireNodeOnGetLocked(st, node, nodeExp)
 				.None
 			} else {
 				(*st).lru.MoveToFront(node)
@@ -152,6 +160,7 @@ fun GetAtLocked[V](st: ^CacheState[V], key: String, nowMs: I64) -> ?V {
 	}
 }
 
+@Cold
 fun ExpireTailLocked[V](st: ^CacheState[V], nowMs: I64) -> Bool {
 	let tail = (*st).lru.Tail()
 	if tail == -1 {
@@ -241,21 +250,33 @@ fun SetAtLocked[V](st: ^CacheState[V], key: String, val: V, expiresAt: I64, weig
 	}
 }
 
+@Cold
 fun PurgeExpiredLocked[V](st: ^CacheState[V], nowMs: I64) -> I64 {
+	if (*st).expiringCount <= 0 {
+		return 0
+	}
 	var removed: I64 = 0
+	var remainingExp = (*st).expiringCount
 	var idx = (*st).lru.Tail()
-	for idx != -1 {
+	for idx != -1 && remainingExp > 0 {
 		let prev = (*st).lru.PrevAt(idx)
 		let exp = (*st).lru.ExpiresAt(idx)
 		if IsExpired(exp, nowMs) {
 			let k = (*st).lru.KeyAt(idx)
 			_ = (*st).index.Delete(k)
 			(*st).lru.Remove(idx)
-			DecrementExpiringIfSetLocked(st, exp)
-			(*st).stats.expirations += 1
 			removed += 1
+			remainingExp -= 1
 		}
 		idx = prev
+	}
+	if removed > 0 {
+		(*st).expiringCount -= removed
+		if (*st).expiringCount < 0 {
+			(*st).expiringCount = 0
+		}
+		UpdateExpiringFlagLocked(st)
+		(*st).stats.expirations += removed
 	}
 	removed
 }
@@ -294,16 +315,20 @@ def[V] Cache[V] {
 		if (*st).hasExpiring.Load() {
 			return self.GetAt(key, NowMs())
 		}
-		WithStateLocked(st) { _ =>
-			let nowMs = if (*st).expiringCount > 0 { NowMs() } else { 0 }
-			GetAtLocked(st, key, nowMs)
-		}
+		(*st).lock.Lock()
+		let nowMs = if (*st).expiringCount > 0 { NowMs() } else { 0 }
+		let res = GetAtLocked(st, key, nowMs)
+		(*st).lock.Unlock()
+		res
 	}
 
 	/// Deterministic lookup at `nowMs`; entries expire when `nowMs >= expiresAt`.
 	pub fun GetAt(self, key: String, nowMs: I64) -> ?V {
 		let st = self.state
-		WithStateLocked(st, _ => GetAtLocked(st, key, nowMs))
+		(*st).lock.Lock()
+		let res = GetAtLocked(st, key, nowMs)
+		(*st).lock.Unlock()
+		res
 	}
 
 	/// Inserts or overwrites `key` with unit weight using the monotonic clock.
@@ -318,10 +343,10 @@ def[V] Cache[V] {
 			if maxW > 0 && 1 > maxW {
 				return .Err(CacheError.New(.LimitExceeded, "weight exceeds maxWeight"))
 			}
-			WithStateLocked(st) { _ =>
-				let nowMs = if (*st).expiringCount > 0 { NowMs() } else { 0 }
-				SetAtLocked(st, key, val, NO_EXPIRY, 1, nowMs)
-			}
+			(*st).lock.Lock()
+			let nowMs = if (*st).expiringCount > 0 { NowMs() } else { 0 }
+			SetAtLocked(st, key, val, NO_EXPIRY, 1, nowMs)
+			(*st).lock.Unlock()
 			return .Ok(.())
 		}
 		self.SetAt(key, val, ttlMs, 1, NowMs())
@@ -343,25 +368,28 @@ def[V] Cache[V] {
 			return .Err(CacheError.New(.LimitExceeded, "weight exceeds maxWeight"))
 		}
 		let expiresAt = ComputeExpiry(ttlMs, nowMs)
-		WithStateLocked(st) { _ => SetAtLocked(st, key, val, expiresAt, weight, nowMs) }
+		(*st).lock.Lock()
+		SetAtLocked(st, key, val, expiresAt, weight, nowMs)
+		(*st).lock.Unlock()
 		.Ok(.())
 	}
 
 	/// Deletes `key` unconditionally, returning `true` when an entry was removed.
 	pub fun Delete(self, key: String) -> Bool {
 		let st = self.state
-		WithStateLocked(st) { _ =>
-			match (*st).index.Get(key) {
-				.Some(node) => {
-					let exp = (*st).lru.ExpiresAt(node)
-					_ = (*st).index.Delete(key)
-					(*st).lru.Remove(node)
-					DecrementExpiringIfSetLocked(st, exp)
-					true
-				}
-				.None => false
+		(*st).lock.Lock()
+		let res = match (*st).index.Get(key) {
+			.Some(node) => {
+				let exp = (*st).lru.ExpiresAt(node)
+				_ = (*st).index.Delete(key)
+				(*st).lru.Remove(node)
+				DecrementExpiringIfSetLocked(st, exp)
+				true
 			}
+			.None => false
 		}
+		(*st).lock.Unlock()
+		res
 	}
 
 	/// Deterministic expiry-aware delete at `nowMs`.
@@ -371,62 +399,72 @@ def[V] Cache[V] {
 	/// `expirations`, and returns `false`.
 	pub fun DeleteAt(self, key: String, nowMs: I64) -> Bool {
 		let st = self.state
-		WithStateLocked(st) { _ =>
-			match (*st).index.Get(key) {
-				.Some(node) => {
-					let exp = (*st).lru.ExpiresAt(node)
-					let expired = IsExpired(exp, nowMs)
-					_ = (*st).index.Delete(key)
-					(*st).lru.Remove(node)
-					DecrementExpiringIfSetLocked(st, exp)
-					if expired {
-						(*st).stats.expirations += 1
-						false
-					} else {
-						true
-					}
+		(*st).lock.Lock()
+		let res = match (*st).index.Get(key) {
+			.Some(node) => {
+				let exp = (*st).lru.ExpiresAt(node)
+				let expired = IsExpired(exp, nowMs)
+				_ = (*st).index.Delete(key)
+				(*st).lru.Remove(node)
+				DecrementExpiringIfSetLocked(st, exp)
+				if expired {
+					(*st).stats.expirations += 1
+					false
+				} else {
+					true
 				}
-				.None => false
 			}
+			.None => false
 		}
+		(*st).lock.Unlock()
+		res
 	}
 
 	/// Removes all entries expired at `nowMs`, returning the number purged.
 	pub fun PurgeExpiredAt(self, nowMs: I64) -> I64 {
 		let st = self.state
-		WithStateLocked(st, _ => PurgeExpiredLocked(st, nowMs))
+		(*st).lock.Lock()
+		let res = PurgeExpiredLocked(st, nowMs)
+		(*st).lock.Unlock()
+		res
 	}
 
 	/// Drops all entries and resets the TinyLFU sketch (cumulative stats remain).
 	pub fun Clear(self) {
 		let st = self.state
-		WithStateLocked(st) { _ =>
-			(*st).lru.Clear()
-			(*st).index = Map[String, I32].New()
-			(*st).expiringCount = 0
-			UpdateExpiringFlagLocked(st)
-			if IsTiny((*st).opts) {
-				(*st).sketch.Reset()
-			}
+		(*st).lock.Lock()
+		(*st).lru.Clear()
+		(*st).index = Map[String, I32].New()
+		(*st).expiringCount = 0
+		UpdateExpiringFlagLocked(st)
+		if IsTiny((*st).opts) {
+			(*st).sketch.Reset()
 		}
+		(*st).lock.Unlock()
 	}
 
 	/// Current number of live entries.
 	pub fun Len(self) -> I64 {
 		let st = self.state
-		WithStateLocked(st, _ => (*st).lru.Len())
+		(*st).lock.Lock()
+		let n = (*st).lru.Len()
+		(*st).lock.Unlock()
+		n
 	}
 
 	/// Returns cumulative counters plus current `len` and `weight`.
 	pub fun Stats(self) -> CacheStats {
 		let st = self.state
-		WithStateLocked(st, _ => CacheStats{
+		(*st).lock.Lock()
+		let out = CacheStats{
 			hits: (*st).stats.hits
 			misses: (*st).stats.misses
 			evictions: (*st).stats.evictions
 			expirations: (*st).stats.expirations
 			len: (*st).lru.Len()
 			weight: (*st).lru.TotalWeight()
-		})
+		}
+		(*st).lock.Unlock()
+		out
 	}
 }

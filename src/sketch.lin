@@ -30,7 +30,7 @@ def CountMinSketch {
 		if d > 8 {
 			d = 8
 		}
-		let perRow = (w + 1) / 2
+		let perRow = (w + 1) >> 1
 		let total = d * perRow
 		let buf = List[U8].WithCapacity(total)
 		var i: I64 = 0
@@ -69,6 +69,7 @@ def CountMinSketch {
 		self.adds
 	}
 
+	@Inline
 	@NoGC
 	fun Mix(x: U64, row: I64) -> U64 {
 		var h = x ^ row as U64 * 0x9E3779B97F4A7C15u64
@@ -79,30 +80,40 @@ def CountMinSketch {
 		h ^ (h >> 31)
 	}
 
+	@Inline
 	@NoGC
-	fun RowOffset(self, row: I64) -> I64 {
-		let rowBytes = if self.rowBytes > 0 {
+	fun EffectiveRowBytes(self) -> I64 {
+		if self.rowBytes > 0 {
 			self.rowBytes
 		} else {
-			(self.width + 1) / 2
+			(self.width + 1) >> 1
 		}
-		row * rowBytes
 	}
 
 	/// Returns the minimum 4-bit counter across all rows for `hash`.
 	@NoGC
 	pub fun Estimate(self, hash: U64) -> I64 {
+		let w = self.width
+		let wU64 = w as U64
+		let isPow2 = (w & w - 1) == 0
+		let mask = (w - 1) as U64
+		let rb = self.EffectiveRowBytes()
+		let bs = self.bytes.AsSlice()
 		var minV: I64 = 15
+		var rowBase: I64 = 0
 		var r: I64 = 0
 		for r < self.depth {
 			let h = CountMinSketch.Mix(hash, r)
-			let col = (h % self.width as U64) as I64
-			let byteIdx = self.RowOffset(r) + col / 2
-			let b = self.bytes[byteIdx]
-			let v = if col % 2 == 0 {
-				(b & 0x0F) as I64
+			let col = if isPow2 {
+				(h & mask) as I64
 			} else {
-				((b >> 4) & 0x0F) as I64
+				(h % wU64) as I64
+			}
+			let b = bs[rowBase + (col >> 1)]
+			let v = if (col & 1) == 0 {
+				(b & 0x0Fu8) as I64
+			} else {
+				((b >> 4u8) & 0x0Fu8) as I64
 			}
 			if v < minV {
 				minV = v
@@ -110,6 +121,7 @@ def CountMinSketch {
 					return 0
 				}
 			}
+			rowBase += rb
 			r += 1
 		}
 		minV
@@ -119,23 +131,35 @@ def CountMinSketch {
 	/// every `sampleSize` increments.
 	@NoGC
 	pub fun Add(var self, hash: U64) {
+		let w = self.width
+		let wU64 = w as U64
+		let isPow2 = (w & w - 1) == 0
+		let mask = (w - 1) as U64
+		let rb = self.EffectiveRowBytes()
+		let bs = self.bytes.AsSlice()
+		var rowBase: I64 = 0
 		var r: I64 = 0
 		for r < self.depth {
 			let h = CountMinSketch.Mix(hash, r)
-			let col = (h % self.width as U64) as I64
-			let byteIdx = self.RowOffset(r) + col / 2
-			let b = self.bytes[byteIdx]
-			if col % 2 == 0 {
-				let v = (b & 0x0F) as I64
-				if v < 15 {
-					self.bytes.Set(byteIdx, ((b & 0xF0) | ((v + 1) as U8)) as U8)
+			let col = if isPow2 {
+				(h & mask) as I64
+			} else {
+				(h % wU64) as I64
+			}
+			let byteIdx = rowBase + (col >> 1)
+			let b = bs[byteIdx]
+			if (col & 1) == 0 {
+				let v = b & 0x0Fu8
+				if v < 15u8 {
+					bs[byteIdx] = (b & 0xF0u8) | v + 1u8
 				}
 			} else {
-				let v = ((b >> 4) & 0x0F) as I64
-				if v < 15 {
-					self.bytes.Set(byteIdx, ((b & 0x0F) | (((v + 1) as U8) << 4)) as U8)
+				let v = (b >> 4u8) & 0x0Fu8
+				if v < 15u8 {
+					bs[byteIdx] = (b & 0x0Fu8) | ((v + 1u8) << 4u8)
 				}
 			}
+			rowBase += rb
 			r += 1
 		}
 		self.adds += 1
@@ -146,24 +170,27 @@ def CountMinSketch {
 	}
 
 	/// Right-shifts every 4-bit counter by one (halves all frequencies).
+	@Cold
 	@NoGC
 	pub fun Decay(var self) {
+		let bs = self.bytes.AsSlice()
+		let n = bs.Len()
 		var i: I64 = 0
-		let n = self.bytes.Len()
 		for i < n {
-			let b = self.bytes[i]
-			self.bytes.Set(i, (b >> 1) & 0x77u8)
+			bs[i] = (bs[i] >> 1u8) & 0x77u8
 			i += 1
 		}
 	}
 
 	/// Zeroes all counters and resets the decay counter.
+	@Cold
 	@NoGC
 	pub fun Reset(var self) {
+		let bs = self.bytes.AsSlice()
+		let n = bs.Len()
 		var i: I64 = 0
-		let n = self.bytes.Len()
 		for i < n {
-			self.bytes.Set(i, 0u8)
+			bs[i] = 0u8
 			i += 1
 		}
 		self.adds = 0
