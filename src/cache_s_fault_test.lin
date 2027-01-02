@@ -1,0 +1,555 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.testing
+import std.time
+
+fun FaultWaitForWaiters(t: ^testing.Test, sf: Singleflight[I64], key: String, want: I64, label: String) {
+	var loops: I64 = 0
+	for sf.WaiterCount(key) < want && loops < 3000 {
+		time.SleepMillis(1)
+		loops += 1
+	}
+	if sf.WaiterCount(key) < want {
+		t.Fail(label + ": timed out waiting for " + want.ToString() + " waiters (got " + sf.WaiterCount(key).ToString() + ")")
+	}
+}
+
+fun FaultReleaseGate(ch: Channel[I64]) {
+	match ch.TrySend(1) {
+		.Ok => .()
+		.Full => .()
+		.Closed => .()
+	}
+}
+
+@Test
+fun TestFaultSingleflightStampedeCollapse24Callers(t: ^testing.Test) {
+	let c = t.AssertOk(Cache[I64].New(CacheOptions.TinyLfu(64)))
+	let sf = Singleflight[I64].New()
+	let calls = box atomic.I64.New(0)
+	let gate = Channel[I64].New(1)
+	let loader: () -> Result[I64, CacheError] = () => {
+		_ = (*calls).FetchAdd(1)
+		_ = <-gate
+		let val: I64 = 7777
+		try c.SetAt("stampede:hot", val, 5000, 1, 1000)
+		.Ok(val)
+	}
+
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 24 {
+		let cacheRef = c
+		let sfRef = sf
+		let loaderRef = loader
+		tasks.Push(spawn {
+			match cacheRef.GetAt("stampede:hot", 1000) {
+				.Some(v) => if v == 7777 { 1 } else { 0 }
+				.None => match sfRef.Do("stampede:hot", loaderRef) {
+					.Ok(v) => if v == 7777 { 1 } else { 0 }
+					.Err(_) => 0
+				}
+			}
+		})
+		w += 1
+	}
+
+	FaultWaitForWaiters(t, sf, "stampede:hot", 23, "24-caller stampede")
+	t.Equal(sf.InFlightCount(), 1, "exactly 1 in-flight key during stampede")
+	FaultReleaseGate(gate)
+
+	var okCount: I64 = 0
+	for task in tasks {
+		okCount += task.Join()
+	}
+	t.Equal(okCount, 24, "all 24 callers received collapsed value")
+	t.Equal((*calls).Load(), 1, "thundering herd collapsed to strictly 1 loader call")
+	t.Equal(sf.InFlightCount(), 0, "no leaked in-flight entries")
+	t.Equal(sf.WaiterCount("stampede:hot"), 0, "no leaked waiters")
+
+	// Subsequent lookup hits the populated cache directly without invoking loader.
+	t.Equal(c.GetAt("stampede:hot", 1500) ?? -1, 7777, "cached value served after stampede")
+	t.Equal((*calls).Load(), 1, "cache hit avoided second loader call")
+}
+
+@Test
+fun TestFaultSingleflightErrorPropagationRecoveryAndIsolation(t: ^testing.Test) {
+	let sf = Singleflight[I64].New()
+	let failCalls = box atomic.I64.New(0)
+	let gateFail = Channel[I64].New(1)
+	let failingLoader: () -> Result[I64, CacheError] = () => {
+		_ = (*failCalls).FetchAdd(1)
+		_ = <-gateFail
+		.Err(CacheError.New(.Internal, "injected upstream failure"))
+	}
+
+	// Wave 1: 16 concurrent callers share one injected loader failure.
+	let wave1: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 16 {
+		let sfRef = sf
+		let l = failingLoader
+		wave1.Push(spawn {
+			match sfRef.Do("flaky:key", l) {
+				.Ok(_) => 0
+				.Err(e) => if e.kind == .Internal && e.message == "injected upstream failure" {
+					1
+				} else {
+					0
+				}
+			}
+		})
+		i += 1
+	}
+	FaultWaitForWaiters(t, sf, "flaky:key", 15, "16-caller failing wave")
+	FaultReleaseGate(gateFail)
+	var errObserved: I64 = 0
+	for task in wave1 {
+		errObserved += task.Join()
+	}
+	t.Equal(errObserved, 16, "all 16 callers observed injected error")
+	t.Equal((*failCalls).Load(), 1, "failed wave invoked loader strictly once")
+	t.Equal(sf.InFlightCount(), 0, "failed flight cleaned up immediately")
+
+	// Wave 2: Immediate recovery stampede on the same key succeeds with 1 fresh call.
+	let recoverCalls = box atomic.I64.New(0)
+	let gateOk = Channel[I64].New(1)
+	let recoverLoader: () -> Result[I64, CacheError] = () => {
+		_ = (*recoverCalls).FetchAdd(1)
+		_ = <-gateOk
+		.Ok(9001)
+	}
+	let wave2: List[Task[I64]] = []
+	i = 0
+	for i < 16 {
+		let sfRef = sf
+		let l = recoverLoader
+		wave2.Push(spawn {
+			match sfRef.Do("flaky:key", l) {
+				.Ok(v) => if v == 9001 { 1 } else { 0 }
+				.Err(_) => 0
+			}
+		})
+		i += 1
+	}
+	FaultWaitForWaiters(t, sf, "flaky:key", 15, "16-caller recovery wave")
+	FaultReleaseGate(gateOk)
+	var okObserved: I64 = 0
+	for task in wave2 {
+		okObserved += task.Join()
+	}
+	t.Equal(okObserved, 16, "all 16 callers received recovered value")
+	t.Equal((*recoverCalls).Load(), 1, "recovery wave invoked loader strictly once")
+	t.Equal(sf.InFlightCount(), 0, "recovery flight cleaned up")
+
+	// Wave 3: Multi-key fault isolation (one failing key must not disturb sibling keys).
+	let gateGood = Channel[I64].New(1)
+	let gateBad = Channel[I64].New(1)
+	let goodCalls = box atomic.I64.New(0)
+	let badCalls = box atomic.I64.New(0)
+	let goodLoader: () -> Result[I64, CacheError] = () => {
+		_ = (*goodCalls).FetchAdd(1)
+		_ = <-gateGood
+		.Ok(55)
+	}
+	let badLoader: () -> Result[I64, CacheError] = () => {
+		_ = (*badCalls).FetchAdd(1)
+		_ = <-gateBad
+		.Err(CacheError.New(.LimitExceeded, "quota hit"))
+	}
+	let wave3: List[Task[I64]] = []
+	i = 0
+	for i < 12 {
+		let sfRef = sf
+		if i % 2 == 0 {
+			let l = goodLoader
+			wave3.Push(spawn {
+				match sfRef.Do("iso:good", l) {
+					.Ok(v) => if v == 55 { 1 } else { 0 }
+					.Err(_) => 0
+				}
+			})
+		} else {
+			let l = badLoader
+			wave3.Push(spawn {
+				match sfRef.Do("iso:bad", l) {
+					.Ok(_) => 0
+					.Err(e) => if e.kind == .LimitExceeded { 1 } else { 0 }
+				}
+			})
+		}
+		i += 1
+	}
+	FaultWaitForWaiters(t, sf, "iso:good", 5, "iso:good waiters")
+	FaultWaitForWaiters(t, sf, "iso:bad", 5, "iso:bad waiters")
+	t.Equal(sf.InFlightCount(), 2, "both isolated keys in flight")
+	FaultReleaseGate(gateBad)
+	FaultReleaseGate(gateGood)
+	var isoPassed: I64 = 0
+	for task in wave3 {
+		isoPassed += task.Join()
+	}
+	t.Equal(isoPassed, 12, "all 12 callers across good and bad keys got expected result")
+	t.Equal((*goodCalls).Load(), 1, "good key loader called once")
+	t.Equal((*badCalls).Load(), 1, "bad key loader called once")
+	t.Equal(sf.InFlightCount(), 0, "all isolated flights cleaned up")
+}
+
+@Test
+fun TestFaultCapacityThrashScanResistanceAndStatsInvariants(t: ^testing.Test) {
+	// Compare hot-set retention under heavy one-hit-wonder scan flood: LRU vs W-TinyLFU.
+	let lru = t.AssertOk(Cache[I64].New(CacheOptions{ capacity: 32; maxWeight: 96; policy: .Lru }))
+	let tiny = t.AssertOk(Cache[I64].New(CacheOptions{ capacity: 32; maxWeight: 96; policy: .TinyLfu }))
+
+	// Warm up 8 hot keys with repeated reads.
+	var h: I64 = 0
+	for h < 8 {
+		let k = "hot:" + h.ToString()
+		t.AssertOk(lru.SetAt(k, h * 10, 0, 1, 0))
+		t.AssertOk(tiny.SetAt(k, h * 10, 0, 1, 0))
+		var r: I64 = 0
+		for r < 12 {
+			_ = lru.GetAt(k, 0)
+			_ = tiny.GetAt(k, 0)
+			r += 1
+		}
+		h += 1
+	}
+
+	// Inject 400 unique one-hit scan keys while checking hard bounds and stats monotonicity.
+	var prevLruEv = lru.Stats().evictions
+	var prevTinyEv = tiny.Stats().evictions
+	var s: I64 = 0
+	for s < 400 {
+		let scanKey = "scan:" + s.ToString()
+		let w = s % 3 + 1
+		t.AssertOk(lru.SetAt(scanKey, s, 0, w, 0))
+		t.AssertOk(tiny.SetAt(scanKey, s, 0, w, 0))
+
+		// Fault injection: oversized weight must return LimitExceeded without mutating state.
+		if s % 50 == 0 {
+			let lruLenBefore = lru.Len()
+			let tinyLenBefore = tiny.Len()
+			match lru.SetAt("oversized", 1, 0, 97, 0) {
+				.Err(e) => t.Assert(e.kind == .LimitExceeded, "lru oversized returns LimitExceeded")
+				.Ok(_) => t.Fail("lru accepted oversized weight")
+			}
+			match tiny.SetAt("oversized", 1, 0, 97, 0) {
+				.Err(e) => t.Assert(e.kind == .LimitExceeded, "tiny oversized returns LimitExceeded")
+				.Ok(_) => t.Fail("tiny accepted oversized weight")
+			}
+			t.Equal(lru.Len(), lruLenBefore, "lru len unchanged after rejected oversized write")
+			t.Equal(tiny.Len(), tinyLenBefore, "tiny len unchanged after rejected oversized write")
+		}
+
+		let ls = lru.Stats()
+		let ts = tiny.Stats()
+		t.Assert(ls.len <= 32 && ls.len == lru.Len(), "lru len <= cap and matches Stats()")
+		t.Assert(ls.weight >= 0 && ls.weight <= 96, "lru weight within [0, maxWeight]")
+		t.Assert(ls.evictions >= prevLruEv, "lru evictions monotonic")
+		t.Assert(ts.len <= 32 && ts.len == tiny.Len(), "tiny len <= cap and matches Stats()")
+		t.Assert(ts.weight >= 0 && ts.weight <= 96, "tiny weight within [0, maxWeight]")
+		t.Assert(ts.evictions >= prevTinyEv, "tiny evictions monotonic")
+		prevLruEv = ls.evictions
+		prevTinyEv = ts.evictions
+		s += 1
+	}
+
+	var lruHotRetained: I64 = 0
+	var tinyHotRetained: I64 = 0
+	h = 0
+	for h < 8 {
+		let k = "hot:" + h.ToString()
+		if lru.GetAt(k, 0) != .None {
+			lruHotRetained += 1
+		}
+		if tiny.GetAt(k, 0) != .None {
+			tinyHotRetained += 1
+		}
+		h += 1
+	}
+	t.Equal(lruHotRetained, 0, "LRU loses all 8 hot keys to 400-key scan flood")
+	t.Assert(tinyHotRetained >= 7, "W-TinyLFU retains hot set under scan pollution (retained >= 7/8)")
+
+	// ShardedCache scan resistance & capacity/weight bounds across 8 shards.
+	let shLru = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions{ capacity: 64; maxWeight: 192; policy: .Lru }, 8))
+	let shTiny = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions{ capacity: 64; maxWeight: 192; policy: .TinyLfu }, 8))
+	h = 0
+	for h < 8 {
+		let k = "shot:" + h.ToString()
+		t.AssertOk(shLru.SetAt(k, h, 0, 1, 0))
+		t.AssertOk(shTiny.SetAt(k, h, 0, 1, 0))
+		var r: I64 = 0
+		for r < 12 {
+			_ = shLru.GetAt(k, 0)
+			_ = shTiny.GetAt(k, 0)
+			r += 1
+		}
+		h += 1
+	}
+	s = 0
+	for s < 600 {
+		let sk = "sscan:" + s.ToString()
+		t.AssertOk(shLru.SetAt(sk, s, 0, s % 3 + 1, 0))
+		t.AssertOk(shTiny.SetAt(sk, s, 0, s % 3 + 1, 0))
+		s += 1
+	}
+	let shLruSt = shLru.Stats()
+	let shTinySt = shTiny.Stats()
+	t.Assert(shLruSt.len <= 64 && shLruSt.len == shLru.Len(), "sharded LRU len <= cap")
+	t.Assert(shLruSt.weight >= 0 && shLruSt.weight <= 192, "sharded LRU weight <= maxWeight")
+	t.Assert(shTinySt.len <= 64 && shTinySt.len == shTiny.Len(), "sharded TinyLFU len <= cap")
+	t.Assert(shTinySt.weight >= 0 && shTinySt.weight <= 192, "sharded TinyLFU weight <= maxWeight")
+	var shLruHot: I64 = 0
+	var shTinyHot: I64 = 0
+	h = 0
+	for h < 8 {
+		let k = "shot:" + h.ToString()
+		if shLru.GetAt(k, 0) != .None {
+			shLruHot += 1
+		}
+		if shTiny.GetAt(k, 0) != .None {
+			shTinyHot += 1
+		}
+		h += 1
+	}
+	t.Equal(shLruHot, 0, "Sharded LRU loses hot keys to 600-key scan flood")
+	t.Assert(shTinyHot >= 6, "Sharded TinyLFU retains hot set under scan flood (>= 6/8)")
+}
+
+@Test
+fun TestFaultConcurrentCapacityThrashSingleAndShardedRace(t: ^testing.Test) {
+	let single = t.AssertOk(Cache[I64].New(CacheOptions{ capacity: 24; maxWeight: 72; policy: .TinyLfu }))
+	let sharded = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions{ capacity: 64; maxWeight: 192; policy: .TinyLfu }, 8))
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let cRef = single
+		let sRef = sharded
+		let wid = w
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 350 {
+				let isHot = i % 4 == 0
+				let key = if isHot {
+					"hot:" + (i % 6).ToString()
+				} else {
+					"thrash:" + wid.ToString() + ":" + i.ToString()
+				}
+				let weight = i % 4 + 1
+				if cRef.SetAt(key, wid * 1000 + i, 0, weight, 0).IsErr() {
+					ok = false
+				}
+				if sRef.SetAt(key, wid * 1000 + i, 0, weight, 0).IsErr() {
+					ok = false
+				}
+				_ = cRef.GetAt(key, 0)
+				_ = sRef.GetAt(key, 0)
+				// Fault injection: negative weight must fail cleanly.
+				if i % 40 == 0 {
+					match cRef.SetAt(key, 1, 0, -1, 0) {
+						.Err(e) => if e.kind != .InvalidConfig {
+							ok = false
+						}
+						.Ok(_) => {
+							ok = false
+						}
+					}
+				}
+				if i % 19 == 0 {
+					let cs = cRef.Stats()
+					let ss = sRef.Stats()
+					if cs.len > 24 || cs.weight > 72 || cs.weight < 0 {
+						ok = false
+					}
+					if ss.len > 64 || ss.weight > 192 || ss.weight < 0 {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 8, "all 8 capacity-thrash workers passed invariants")
+	let cs = single.Stats()
+	let ss = sharded.Stats()
+	t.Assert(cs.len == single.Len() && cs.len <= 24 && cs.weight <= 72, "single cache final bounds")
+	t.Assert(ss.len == sharded.Len() && ss.len <= 64 && ss.weight <= 192, "sharded cache final bounds")
+	t.Assert(cs.evictions > 0 && ss.evictions > 0, "evictions occurred under thrash")
+}
+
+@Test
+fun TestFaultTtlBoundariesOverwriteRefreshAndNegativeEdges(t: ^testing.Test) {
+	let c = t.AssertOk(Cache[I64].New(CacheOptions.Lru(64)))
+	let maxI64: I64 = 9223372036854775807
+	let minI64: I64 = -9223372036854775807 - 1
+
+	// Zero TTL is immortal across extreme timestamps.
+	t.AssertOk(c.SetAt("immortal", 111, 0, 1, 100))
+	t.Equal(c.GetAt("immortal", 100) ?? -1, 111)
+	t.Equal(c.GetAt("immortal", maxI64 - 1) ?? -1, 111)
+
+	// Overflowing nowMs + ttlMs saturates to NO_EXPIRY.
+	t.AssertOk(c.SetAt("sat", 222, 500, 1, maxI64 - 10))
+	t.Equal(c.GetAt("sat", maxI64 - 1) ?? -1, 222)
+
+	// Exact boundary: expires at nowMs == expiresAt, live at expiresAt - 1.
+	t.AssertOk(c.SetAt("edge", 333, 50, 1, 1000))
+	t.Equal(c.GetAt("edge", 1049) ?? -1, 333, "live at expiresAt - 1")
+
+	// Negative TTL fault injection must return InvalidConfig and NOT touch existing entry/TTL.
+	match c.SetAt("edge", 999, -1, 1, 1049) {
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "ttlMs=-1 rejected")
+		.Ok(_) => t.Fail("ttlMs=-1 must fail")
+	}
+	match c.SetAt("edge", 999, minI64, 1, 1049) {
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "ttlMs=I64_MIN rejected")
+		.Ok(_) => t.Fail("ttlMs=I64_MIN must fail")
+	}
+	match c.Set("edge", 999, -5) {
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "Set ttlMs=-5 rejected")
+		.Ok(_) => t.Fail("Set ttlMs=-5 must fail")
+	}
+	t.Equal(c.GetAt("edge", 1049) ?? -1, 333, "existing entry intact after negative TTL faults")
+
+	// Overwrite refreshes TTL: extend deadline from 1050 to 1140.
+	t.AssertOk(c.SetAt("edge", 444, 100, 1, 1040))
+	t.Equal(c.GetAt("edge", 1050) ?? -1, 444, "overwrite refreshed TTL past old deadline 1050")
+	t.Equal(c.GetAt("edge", 1139) ?? -1, 444, "live at refreshed expiresAt - 1")
+	t.Assert(c.GetAt("edge", 1140) == .None, "expired at refreshed expiresAt == 1140")
+
+	// Overwrite transitions: TTL -> immortal -> TTL -> PurgeExpiredAt.
+	t.AssertOk(c.SetAt("flip", 10, 20, 1, 2000))
+	t.AssertOk(c.SetAt("flip", 20, 0, 1, 2010))
+	t.Equal(c.PurgeExpiredAt(2050), 0, "immortal overwrite not purged")
+	t.Equal(c.GetAt("flip", 999999) ?? -1, 20)
+	t.AssertOk(c.SetAt("flip", 30, 25, 1, 3000))
+	t.Equal(c.PurgeExpiredAt(3024), 0, "not yet expired at 3024")
+	t.Equal(c.PurgeExpiredAt(3025), 1, "purged at exact deadline 3025")
+	t.Assert(c.GetAt("flip", 3025) == .None)
+
+	// ShardedCache PurgeExpiredAt & DeleteAt boundary consistency.
+	let sc = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions.Lru(64), 8))
+	var k: I64 = 0
+	for k < 20 {
+		t.AssertOk(sc.SetAt("se:" + k.ToString(), k, 10 + k, 1, 5000))
+		k += 1
+	}
+	t.AssertOk(sc.SetAt("se:immortal", 1, 0, 1, 5000))
+	t.Equal(sc.PurgeExpiredAt(5015), 6, "purged keys with ttl 10..15 (6 entries)")
+	t.Assert(sc.DeleteAt("se:10", 5019), "se:10 (exp 5020) live at 5019")
+	t.Assert(!sc.DeleteAt("se:6", 5016), "se:6 (exp 5016) expired at 5016 returns false")
+	t.Equal(sc.PurgeExpiredAt(6000), 12, "remaining 12 expiring entries purged")
+	t.Equal(sc.Len(), 1, "only immortal entry remains")
+	t.Equal(sc.GetAt("se:immortal", 6000) ?? -1, 1)
+}
+
+@Test
+fun TestFaultConcurrentTtlExpirationStormRace(t: ^testing.Test) {
+	let c = t.AssertOk(Cache[I64].New(CacheOptions.Lru(256)))
+	let sc = t.AssertOk(ShardedCache[I64].WithShards(CacheOptions.TinyLfu(256), 8))
+	// Seed immortal sentinel keys that must survive the entire expiration storm.
+	t.AssertOk(c.SetAt("sentinel:0", 4242, 0, 1, 0))
+	t.AssertOk(sc.SetAt("sentinel:0", 4242, 0, 1, 0))
+
+	let logicalClock = box atomic.I64.New(1000)
+	let totalPurged = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+
+	// 6 mutator/reader workers + 2 dedicated PurgeExpiredAt sweeper workers under --race.
+	var w: I64 = 0
+	for w < 8 {
+		let cRef = c
+		let sRef = sc
+		let clk = logicalClock
+		let purgedAcc = totalPurged
+		let wid = w
+		tasks.Push(spawn {
+			var ok = true
+			if wid < 6 {
+				var i: I64 = 0
+				for i < 300 {
+					let nowMs = (*clk).FetchAdd(2) + 2
+					let key = "ttl:" + ((wid * 13 + i) % 48).ToString()
+					let ttl: I64 = (i % 5 + 1) * 10
+					if cRef.SetAt(key, i, ttl, 1, nowMs).IsErr() {
+						ok = false
+					}
+					if sRef.SetAt(key, i, ttl, 1, nowMs).IsErr() {
+						ok = false
+					}
+					// Refresh TTL on overwrite every 3rd step.
+					if i % 3 == 0 {
+						if cRef.SetAt(key, i + 1, ttl + 20, 1, nowMs).IsErr() {
+							ok = false
+						}
+						if sRef.SetAt(key, i + 1, ttl + 20, 1, nowMs).IsErr() {
+							ok = false
+						}
+					}
+					// Negative TTL fault injection must never fail unexpectedly or delete keys.
+					if i % 37 == 0 {
+						match cRef.SetAt(key, -1, -10, 1, nowMs) {
+							.Err(e) => if e.kind != .InvalidConfig {
+								ok = false
+							}
+							.Ok(_) => {
+								ok = false
+							}
+						}
+					}
+					_ = cRef.GetAt(key, nowMs + 15)
+					_ = sRef.GetAt(key, nowMs + 15)
+					if i % 11 == 0 {
+						_ = cRef.DeleteAt(key, nowMs + 25)
+						_ = sRef.DeleteAt(key, nowMs + 25)
+					}
+					i += 1
+				}
+			} else {
+				var s: I64 = 0
+				for s < 180 {
+					let nowMs = (*clk).Load()
+					let p1 = cRef.PurgeExpiredAt(nowMs)
+					let p2 = sRef.PurgeExpiredAt(nowMs)
+					if p1 < 0 || p2 < 0 {
+						ok = false
+					}
+					_ = (*purgedAcc).FetchAdd(p1 + p2)
+					time.SleepMillis(0)
+					s += 1
+				}
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 8, "all 8 TTL storm workers and sweepers succeeded cleanly")
+
+	// Advance clock well past any TTL and sweep everything expired.
+	let finalNow = (*logicalClock).Load() + 100_000
+	_ = c.PurgeExpiredAt(finalNow)
+	_ = sc.PurgeExpiredAt(finalNow)
+
+	t.Equal(c.Len(), 1, "only immortal sentinel survives final purge on Cache")
+	t.Equal(sc.Len(), 1, "only immortal sentinel survives final purge on ShardedCache")
+	t.Equal(c.GetAt("sentinel:0", finalNow) ?? -1, 4242, "Cache sentinel intact")
+	t.Equal(sc.GetAt("sentinel:0", finalNow) ?? -1, 4242, "ShardedCache sentinel intact")
+	t.Assert(!(*c.state).hasExpiring.Load(), "Cache hasExpiring reset after full expiry purge")
+	t.Assert(c.Stats().expirations > 0, "Cache recorded expirations during storm")
+	t.Assert(sc.Stats().expirations > 0, "ShardedCache recorded expirations during storm")
+	t.Assert((*totalPurged).Load() >= 0, "purged counter valid")
+}

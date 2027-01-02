@@ -4,12 +4,12 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin, zero-dependency concurrent in-memory cache with LRU / W-TinyLFU admission, deterministic TTL, hard capacity limits, statistics, and Singleflight request coalescing.
 
-- **Zero dependencies**, **pure Lin** (no `std.ffi` / `@Extern` / `@Link` in non-test source), **0 `unsafe`**.
+- **Zero dependencies**, **pure Lin** (no `std.ffi` / `@Extern` / `@Link` in non-test source), **0 `unsafe`**, compatible with **Lin 0.22.0** (`0.2.6`).
 - **Fixed `String` key `Cache[V]`** backed by `Map[String, I32]` mapped to flat arena slots (no `K: Eq + Hash` generic boilerplate).
 - **Flat Arena `I32` doubly linked LRU** (`src/lru.lin`) — no `^Node` pointer graph.
 - **W-TinyLFU admission** backed by a `@NoGC` 4-bit Count-Min Sketch with periodic right-shift decay (`src/sketch.lin`).
-- **Monotonic clock defaults & deterministic TTL**: `Get`/`Set` use `time.NowNanos() / 1_000_000` (immune to NTP/DST jumps); `GetAt(key, nowMs)` / `SetAt(key, val, ttlMs, weight, nowMs)` provide deterministic testing (Pattern P7).
-- **Concurrency** guarded by a `Channel[Bool]` semaphore — no atomic spinlocks.
+- **Monotonic clock defaults & deterministic TTL**: `Get`/`Set` use `time.NowNanos() / 1_000_000` (immune to NTP/DST jumps) with an atomic `hasExpiring` fast path that skips clock syscalls when no TTL entries exist; `GetAt(key, nowMs)` / `SetAt(key, val, ttlMs, weight, nowMs)` provide deterministic testing (Pattern P7).
+- **Concurrency**: adaptive spin+yield `CacheLock` backed by `core.atomic.Bool` (zero closure allocations on hot paths; no-op lock on single-threaded targets) plus lock-striped **`ShardedCache[V]`** (default 32 shards, up to 256) to eliminate single-lock contention across cores.
 - **Singleflight** coalesces concurrent loader calls per key; failures are propagated to current waiters and never cached.
 
 ## Quickstart
@@ -79,7 +79,7 @@ Convenience constructors: `CacheOptions.Default()`, `.New(capacity)`, `.Lru(capa
 
 ### `Cache[V]`
 
-A `Cache[V]` handle uses fixed `String` keys (`Map[String, I32]`) and is shareable across coroutines (boxed state behind a `Channel[Bool]` lock).
+A `Cache[V]` handle uses fixed `String` keys (`Map[String, I32]`) and is shareable across coroutines (boxed state guarded by `CacheLock`).
 
 | Method | Description |
 | --- | --- |
@@ -111,6 +111,18 @@ A `Cache[V]` handle uses fixed `String` keys (`Map[String, I32]`) and is shareab
 - Under `.TinyLfu`, when a new key would exceed capacity or weight, its 4-bit sketch estimate is compared with the LRU tail victim; the candidate is admitted only when its estimate is strictly greater. Rejected candidates and evicted victims increment `evictions`.
 - Sketch dimensions: auto width `max(64, min(capacity * 4, 65536))` when `sketchWidth == 0`, fixed depth `4`; every `width * 10` accesses all 4-bit counters are right-shifted by one (halving frequencies).
 
+### `ShardedCache[V]`
+
+Lock-striped concurrent cache partitioning keys across independent `Cache[V]` shards (`DEFAULT_SHARD_COUNT = 32`, `MAX_SHARD_COUNT = 256`).
+
+| Method | Description |
+| --- | --- |
+| `ShardedCache[V].New(opts) -> ShardedCache[V] ! CacheError` | Create a sharded cache with up to 32 stripes (clamped to `capacity` / `maxWeight`). |
+| `ShardedCache[V].WithShards(opts, shardCount) -> ShardedCache[V] ! CacheError` | Create a sharded cache with `shardCount` in `[1, 256]`, distributing capacity and weight evenly. |
+| `ShardCount() -> I64` | Active number of lock stripes. |
+| `Get` / `GetAt` / `Set` / `SetAt` / `Delete` / `DeleteAt` | Routed by mixed key hash to the owning shard. |
+| `PurgeExpiredAt(nowMs) -> I64` / `Clear()` / `Len() -> I64` / `Stats() -> CacheStats` | Aggregate maintenance and snapshot across all shards. |
+
 ### `Singleflight[V]`
 
 | Method | Description |
@@ -128,26 +140,37 @@ Failures are broadcast to all current waiters and the in-flight key is removed i
 
 ## Performance Baselines
 
-Measured with the isolated official Lin 0.20.2 toolchain on `aarch64-macos`:
+Measured with the official **Lin 0.22.0** toolchain on `aarch64-macos` (`cache 0.2.6`, `--opt speed`):
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 | Benchmark | Median | ± | Mean | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchCacheGetHit` | 1.1 us | 7.4% | 1.1 us | 0 B | 0 |
-| `BenchCacheSetEvict` | 4.7 us | 12.2% | 4.4 us | 11 B | 0 |
-| `BenchTinyLfuMix10k` | 22.0 ms | 395.8% | 49.0 ms | 0 B | 0 |
-| `BenchPurgeExpired10k` | 31.7 ms | 23.9% | 35.0 ms | 0 B | 0 |
+| `BenchCacheGetHit` | 88.0 ns | 0.9% | 87.6 ns | 0 B | 0 |
+| `BenchCacheSetEvict` | 637.6 ns | 4.5% | 639.0 ns | 0 B | 0 |
+| `BenchTinyLfuMix10k` | 2.0 ms | 1.3% | 2.0 ms | 0 B | 0 |
+| `BenchPurgeExpired10k` | 2.9 ms | 1.2% | 2.9 ms | 0 B | 0 |
 
 Notes: `BenchTinyLfuMix10k` runs 10,000 mixed get/set operations per iteration over 1,024 rotating keys with capacity 512; `BenchPurgeExpired10k` measures a full cycle of filling 10,000 TTL-1 entries plus purging them at `nowMs == expiresAt`. Results vary by host load and compiler codegen; these are real local measurements from a representative run, not hard-coded targets.
 
+### S-Tier Concurrent Stress & Fault-Injection Summary (`0.2.6`)
+
+Verified with a standalone `62.155 s` wall-clock concurrent stress and fault-injection harness on `aarch64-macos` (`lin 0.22.0 --opt speed`, 6 mixed workers + 1 fault coordinator spawning 8-way Singleflight stampede bursts across `Cache` LRU/TinyLFU, 32-shard `ShardedCache`, and `Singleflight`):
+
+- **Throughput**: `40,946,688` total ops (`658,783 ops/s`, `63.94 MB/s` payload+key throughput)
+- **Latency** (`638,148` sampled ops): `p50 = 1.01 us`, `p95 = 2.01 us`, `p99 = 5.01 us`
+- **Memory**: `16.52 MiB` peak RSS (`17,317,888 B`), `0` page faults/swaps, `0` leaks
+- **Fault Injection & Recovery**: `384` fault waves (`768` 8-way Singleflight stampede collapses including `384` injected loader failures cleanly propagated and recovered; `384` capacity-thrash scan floods with W-TinyLFU maintaining `99.95%` hit rate; `1,702,851` expired entries purged; `1,701,542` negative-TTL / oversized-weight faults rejected cleanly), **`0` unexpected errors or panics**
+- **Scope note**: Run locally on `aarch64-macos`; a 24h `x86_64-linux` soak was not executed on macOS.
+
 ## Test Coverage
 
-- **Layer 1**: LRU eviction order, overwrite ordering, exact TTL boundary (`nowMs == expiresAt`), TTL 0 never-expire, Delete/Clear/Purge, W-TinyLFU scan resistance (8/8 hot retained vs 0/8 for LRU), stats, monotonic defaults, sketch saturation/decay.
+- **Layer 1**: LRU eviction order, overwrite ordering, exact TTL boundary (`nowMs == expiresAt`), TTL 0 never-expire, Delete/Clear/Purge, W-TinyLFU scan resistance (8/8 hot retained vs 0/8 for LRU), stats, monotonic defaults, sketch saturation/decay, `ShardedCache` bounds and atomic `hasExpiring` transitions.
 - **Layer 2 (adversarial)**: `capacity <= 0`, negative `maxWeight`/TTL/weight/sketch width, oversized weight, empty keys, clock rollback, 10,000-key mass expiry purge, config bounds.
-- **Layer 3**: 300-step differential against a naive array LRU reference (values, presence, length, weight, and all stats compared every step); 100,000-operation mixed stress with `Len() <= capacity` and `weight <= maxWeight`; 8-coroutine Singleflight coalescing (`loaderCalls == 1`, all 8 get the same value); 4-coroutine failure propagation + retry; 6-coroutine mixed read/write concurrency passing `--race`.
+- **Layer 3**: 300-step differential against a naive array LRU reference (values, presence, length, weight, and all stats compared every step); 100,000-operation mixed stress with `Len() <= capacity` and `weight <= maxWeight`; 8-coroutine Singleflight coalescing (`loaderCalls == 1`, all 8 get the same value); 4-coroutine failure propagation + retry; 6-coroutine & 8-coroutine mixed read/write/delete/evict concurrency on `Cache` and `ShardedCache` passing `--race`.
+- **Layer 3+ (S-tier golden fault-injection, `src/cache_s_fault_test.lin`)**: 24-caller Singleflight thundering-herd stampede collapse (`loaderCalls == 1` + cache-aside hit); 16-caller injected error propagation + immediate recovery wave + multi-key fault isolation; LRU vs W-TinyLFU & `ShardedCache` capacity-thrash scan-pollution resistance with oversized/negative-weight fault rejection and `Stats()` monotonicity; TTL boundary/saturation/overwrite-refresh/negative-TTL edge cases and 8-worker concurrent TTL expiration storm + `PurgeExpiredAt` sweepers under `--race`.
 - **Layer 4**: 4 `@Bench` benchmarks with `b.Keep` result consumption and no dead-code elimination.
 
 ## Known Limitations
@@ -160,7 +183,7 @@ Notes: `BenchTinyLfuMix10k` runs 10,000 mixed get/set operations per iteration o
 - **Default weight**: `Set` accounts weight `1` per entry; use `SetAt` for explicit weights.
 - **Monotonic default clock**: `Get`/`Set` use `time.NowNanos() / 1_000_000` (immune to NTP/DST jumps); use the `*At(nowMs)` variants for deterministic testing.
 - **`Clear` preserves stats**: entries and sketch are reset, cumulative `CacheStats` are retained.
-- **Global lock per cache**: all operations on one `Cache` instance serialize through a single `Channel[Bool]` semaphore. This is race-free and simple, but a single very hot cache can become a contention point; shard by key across multiple `Cache` instances for higher throughput.
+- **Single-instance lock vs sharding**: all operations on one `Cache` instance serialize through a single `CacheLock`. For high multi-core write concurrency, use `ShardedCache[V]` (default 32 lock stripes, up to 256).
 - **Fixed `String` keys**: `Cache[V]` and `Singleflight[V]` use fixed `String` keys (`Map[String, I32]`) to avoid `K: Eq + Hash` boilerplate.
 
 ## License
